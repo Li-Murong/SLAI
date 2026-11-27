@@ -1,0 +1,6 @@
+{
+  "response_weight": 0.7,
+  "workload_weight": 0.3,
+  "response_scale_minutes": 60,
+  "workload_scale": 4
+}

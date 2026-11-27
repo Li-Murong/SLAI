@@ -1,0 +1,4 @@
+fault_type_id,symptom,display_name
+lock_jammed,jammed,卡住
+lock_no_power,no_power,无电
+lock_other,other,其他

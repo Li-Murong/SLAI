@@ -1,0 +1,4 @@
+fault_type_id,symptom,display_name
+plumbing_leak,leak,漏水
+plumbing_blocked,blocked,堵塞
+plumbing_other,other,其他

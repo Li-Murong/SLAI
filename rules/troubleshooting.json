@@ -1,0 +1,18 @@
+{
+  "default": {
+    "rule_id": "R00",
+    "instruction": "建议由有相应资质的维修人员现场检查。"
+  },
+  "checks": [
+    {
+      "rule_id": "R01",
+      "fault_type_id": "air_conditioner_not_cooling",
+      "instruction": "可查看遥控器是否处于制冷模式。"
+    },
+    {
+      "rule_id": "R02",
+      "fault_type_id": "plumbing_blocked",
+      "instruction": "可先停止使用堵塞的排水口。"
+    }
+  ]
+}

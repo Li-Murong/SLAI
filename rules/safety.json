@@ -1,0 +1,25 @@
+{
+  "negation_pattern": "(?:没有|并无|未闻到|没闻到|未发现|无)(?:异响(?:和|、)|任何)?\\s*$",
+  "signals": [
+    {
+      "rule_id": "S01",
+      "signal": "gas",
+      "pattern": "燃气泄漏|煤气泄漏|煤气味|燃气味|闻到.*?燃气"
+    },
+    {
+      "rule_id": "S02",
+      "signal": "electric_shock",
+      "pattern": "漏电|触电|电麻|被电到"
+    },
+    {
+      "rule_id": "S03",
+      "signal": "smoke",
+      "pattern": "冒烟|起火|着火|焦味|烧焦味|电火花"
+    },
+    {
+      "rule_id": "S04",
+      "signal": "water_near_power",
+      "pattern": "插座进水|漏水.*?插座|插座.*?积水"
+    }
+  ]
+}

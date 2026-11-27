@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>SLAI · 登录</title>
+  <link rel="stylesheet" href="/assets/style.css">
+  <link rel="stylesheet" href="/assets/login.css">
+  <script type="module" src="/assets/js/login.js"></script>
+</head>
+<body class="login-page">
+  <section class="login-story" aria-label="智慧公寓服务">
+    <a class="login-brand" href="/" aria-label="SLAI 首页"><span class="login-mark">S</span><strong>SLAI<span>.</span></strong><small>智慧公寓服务</small></a>
+    <div class="story-content"><div class="eyebrow" id="story-eyebrow">A LITTLE HELP, A BETTER HOME</div><h1 id="story-title">家的小问题，<br>我们一起解决。</h1><p id="story-description">从一句报修，到安心如常。<br>让每一处生活，都被好好照顾。</p><div class="home-art" aria-hidden="true"><div class="art-orbit"></div><div class="art-sun"></div><div class="art-building"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><div class="art-building small-building"><i></i><i></i><i></i><i></i></div><div class="art-ground"></div><span class="art-label">SERVICE WITH CARE</span></div></div>
+    <div class="story-bottom">SLAI MAINTENANCE <span>温暖响应，安心到家。</span></div>
+  </section>
+  <main class="login-form-panel">
+    <a class="back-entry" href="/">← 返回入口选择</a>
+    <div class="login-form-wrap"><span class="portal-label" id="portal-label">住户专属入口</span><h2 id="login-title">欢迎回家。</h2><p class="login-subtitle" id="login-subtitle">登录你的住户账号，开启便捷报修服务。</p>
+      <form id="login-form">
+        <label for="username" id="username-label">住户账号</label>
+        <input id="username" name="username" type="text" autocomplete="username" maxlength="64" placeholder="请输入你的账号" required autofocus>
+        <label for="password">登录密码</label>
+        <div class="password-field"><input id="password" name="password" type="password" autocomplete="current-password" maxlength="256" placeholder="请输入登录密码" required><button type="button" id="toggle-password" aria-label="显示密码">显示</button></div>
+        <p id="login-error" class="login-error" role="alert" aria-live="assertive"></p>
+        <button class="button primary login-submit" id="login-submit" type="submit"><span id="submit-label">登录住户端</span><span>→</span></button>
+      </form>
+      <p class="account-help">如需开通或找回账号，请联系公寓管理员。</p>
+      <div class="other-portal"><span id="other-portal-copy">你是公寓员工？</span><a id="other-portal-link" href="/staff/login">前往员工入口 →</a></div>
+    </div>
+    <footer class="login-footer">SLAI · 智慧公寓服务</footer>
+  </main>
+</body>
+</html>
