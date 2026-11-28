@@ -1,3 +1,4 @@
+import { incidentsPanel, queuePanel } from "./v2.js";
 import { $, icon, esc, activeStates, state, toast, dateValue, time, badge, fault, empty, eventLabel, pageHeading } from "./core.js";
 
 function filteredTickets() {
@@ -7,8 +8,9 @@ function filteredTickets() {
 
 function reviewQueue() {
   const pending = state.data.reviews.filter(r => r.status === "PENDING");
-  return `<section class="panel records-panel"><div class="panel-header"><h2>待人工复核</h2><span class="count">${pending.length}</span></div>
-    ${pending.length ? pending.map(r => `<article class="review-item"><strong>${r.urgent ? "紧急 · " : ""}${esc(r.unit_id || "房间待核对")} · ${esc(r.reason)}</strong>
+  const returned = new Set(state.data.tickets.filter(t => t.return_count).map(t => t.id));
+  return `<section class="panel records-panel"><div class="panel-header"><h2>人工处理中心</h2><span class="count">${pending.length}</span></div>
+    ${pending.length ? pending.map(r => `<article class="review-item"><strong>${r.urgent ? "紧急 · " : ""}${returned.has(r.ticket_id) ? "退单工单 · " : ""}${esc(r.unit_id || "房间待核对")} · ${esc(r.reason)}</strong>
     <p>${esc(r.original_text || r.detail)}</p><small>${time(r.created_at)} · ${esc(r.id)}</small>
     <button class="button secondary compact" data-review="${esc(r.id)}">处理事项</button></article>`).join("") : '<p class="review-item">当前没有待复核事项</p>'}</section>`;
 }
@@ -19,7 +21,7 @@ function adminPage() {
   const average = durations.length ? `${Math.round(durations.reduce((a, b) => a + b, 0) / durations.length)}<small>分钟</small>` : "—";
   return `${pageHeading("EVERY RESPONSE COUNTS", "每一次响应，都有迹可循。", "从报修到完成，掌握服务全貌与每一处细节。", `<button class="button secondary" id="refresh">${icon("refresh")} 刷新数据</button>`) }
     <div class="metrics">${[["累计报修工单", all.length, "file", "全部已登记工单"], ["正在处理", active.length, "clock", "含待派单、待接单和维修中"], ["已完成维修", resolved.length, "check", "包含住户确认已恢复的工单"], ["平均维修用时", average, "wrench", "按有开工及完工时间的工单计算"]].map(([label, value, glyph, note]) => `<section class="panel metric"><div><span>${label}</span><span class="metric-icon">${icon(glyph)}</span></div><strong>${value}</strong><p>${note}</p></section>`).join("")}</div>
-    ${reviewQueue()}<div class="analytics-row"><section class="panel trend-panel"><div class="panel-header"><h2>报修趋势</h2><span class="subtle">近 7 天 · 新增工单</span></div>${trend()}</section><section class="panel distribution-panel"><div class="panel-header"><h2>工单状态分布</h2><span class="subtle">共 ${all.length} 单</span></div><div class="distribution">${Object.entries(state.data.statuses).map(([key, name]) => { const count = all.filter(t => t.status === key).length; return `<div class="distribution-row"><span><i class="status-dot ${key.toLowerCase()}"></i>${name}</span><div class="distribution-track"><i class="${key.toLowerCase()}" style="width:${all.length ? count / all.length * 100 : 0}%"></i></div><strong>${count}</strong></div>`; }).join("")}</div></section></div>
+    ${reviewQueue()}${incidentsPanel()}<section class="v2-section"><h2>维修资源总览</h2>${state.data.technicians.map(person=>queuePanel(person,true)).join("")}</section><div class="analytics-row"><section class="panel trend-panel"><div class="panel-header"><h2>报修趋势</h2><span class="subtle">近 7 天 · 新增工单</span></div>${trend()}</section><section class="panel distribution-panel"><div class="panel-header"><h2>工单状态分布</h2><span class="subtle">共 ${all.length} 单</span></div><div class="distribution">${Object.entries(state.data.statuses).map(([key, name]) => { const count = all.filter(t => t.status === key).length; return `<div class="distribution-row"><span><i class="status-dot ${key.toLowerCase()}"></i>${name}</span><div class="distribution-track"><i class="${key.toLowerCase()}" style="width:${all.length ? count / all.length * 100 : 0}%"></i></div><strong>${count}</strong></div>`; }).join("")}</div></section></div>
     <section class="panel records-panel"><div class="panel-header"><div class="tabs admin-tabs"><button data-admin-tab="tickets" class="${state.adminTab === "tickets" ? "selected" : ""}">工单记录 <span>${all.length}</span></button><button data-admin-tab="events" class="${state.adminTab === "events" ? "selected" : ""}">操作日志 <span>${state.data.events.length}</span></button></div>${state.adminTab === "tickets" ? `<button class="button secondary compact" id="export">${icon("download")} 导出 CSV</button>` : `<span class="subtle">含安全升级与退单记录</span>`}</div>${state.adminTab === "tickets" ? `<div class="table-filters"><label class="search-box">${icon("search")}<input id="admin-search" value="${esc(state.search)}" placeholder="搜索工单号、资产编号、房号或人员" aria-label="搜索工单"></label><select id="status-filter" aria-label="工单状态"><option value="all">全部状态</option>${Object.entries(state.data.statuses).map(([key, name]) => `<option value="${key}" ${state.status === key ? "selected" : ""}>${name}</option>`).join("")}</select><select id="period-filter" aria-label="报修时间范围">${[["all", "全部时间"], ["7", "近 7 天"], ["30", "近 30 天"]].map(([key, name]) => `<option value="${key}" ${state.period === key ? "selected" : ""}>${name}</option>`).join("")}</select></div><div id="table-area">${ticketTable()}</div>` : eventTable()}</section>`;
 }
 

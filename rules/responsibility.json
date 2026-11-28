@@ -1,0 +1,23 @@
+{
+  "warranty_rule": "R-WARRANTY",
+  "normal_use_rule": "R-NORMAL",
+  "resident_damage_rule": "R-ADMITTED-DAMAGE",
+  "uncertain_rule": "R-REVIEW",
+  "manual_rule": "R-ADMIN",
+  "covered_symptoms": [
+    "not_cooling",
+    "not_heating",
+    "no_power",
+    "leak",
+    "jammed",
+    "recognition"
+  ],
+  "external_symptoms": [
+    "damage",
+    "tap_damage"
+  ],
+  "resident_admission_pattern": "(?:我|住户本人)(?:自己|不小心|亲手)?(?:摔坏|砸坏|撞坏|擅自改装|自行改装)",
+  "contradiction_pattern": "不是我|没撞|没摔|没有人为|并非我|证据冲突",
+  "onsite_external_pattern": "撞击|外力损坏|摔坏|砸坏|人为损坏|擅自改装",
+  "onsite_wear_pattern": "自然磨损|自然老化|正常使用"
+}

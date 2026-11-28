@@ -1,4 +1,6 @@
-model_id,device_type_id,model_name
-MD-001,air_conditioner,演示壁挂空调 35
-MD-002,electrical,演示吸顶灯 24W
-MD-003,plumbing,演示单柄水龙头
+model_id,device_type_id,model_name,reference_cost_cents
+MD-001,air_conditioner,演示壁挂空调 35,250000
+MD-002,electrical,演示电气设施,30000
+MD-003,plumbing,演示供排水设施,50000
+MD-004,water_heater,演示储水热水器,120000
+MD-005,lock,演示智能门锁,80000

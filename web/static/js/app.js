@@ -1,4 +1,5 @@
-import { originalReport, $, icon, esc, roles, state, loginURL, toast, api, fault } from "./core.js";
+import { bindV2, photoURL, uploadPhoto } from "./v2.js";
+import { originalReport, $, icon, esc, roles, state, loginURL, toast, api, fault, time } from "./core.js";
 
 import { residentPage, residentAside, residentTicket } from "./resident.js";
 import { technicianPage } from "./technician.js";
@@ -14,10 +15,10 @@ function shell() {
     <div class="nav-label">工作空间 / WORKSPACE</div>
     <nav aria-label="工作空间">${Object.entries(roles).filter(([key]) => key === state.user.role).map(([key, [name, glyph]]) => `<a href="${esc(state.user.home)}" class="nav-item ${key === state.role ? "current" : ""}" ${key === state.role ? 'aria-current="page"' : ""}>${icon(glyph)}<span>${name}</span>${key === state.role ? '<span class="nav-dot"></span>' : ""}</a>`).join("")}</nav>
     <div class="sidebar-note"><span class="note-spark">${icon("spark")}</span><strong>让每一处生活<br>都被好好照顾。</strong><p>从一句报修，到安心如常。</p><span>SERVICE WITH CARE ${icon("arrow")}</span></div>
-    <div class="sidebar-bottom"><span class="tiny-dot"></span> ${esc(state.user.name)} · 已登录<small>SLAI MAINTENANCE · v1.0</small></div>
+    <div class="sidebar-bottom"><span class="tiny-dot"></span> ${esc(state.user.name)} · 已登录<small>SLAI MAINTENANCE · v2.0</small></div>
   </aside><div class="workspace"><header class="topbar"><div class="breadcrumb">智慧维修 <span>/</span> <strong>${label}</strong></div><div class="top-actions"><span class="connection ${state.offline ? "disconnected" : ""}"><i></i>${state.offline ? "连接中断" : "服务已连接"}</span><button class="text-button" id="logout">退出登录</button><span class="top-divider"></span><span class="avatar small">${state.role === "resident" ? "住" : state.role === "technician" ? "修" : "管"}</span></div></header>
     <main id="main" tabindex="-1">${state.role === "resident" ? residentPage() : state.role === "technician" ? technicianPage() : adminPage()}</main>
-    <footer>用心响应每一份生活所需。<span>演示数据 · ETA 为派单时估计值</span></footer></div>`;
+    <footer>用心响应每一份生活所需。<span>模拟数据 · 时间为动态估算</span></footer></div>`;
   bind();
   const messages = $(".messages"); if (messages) messages.scrollTop = messages.scrollHeight;
 }
@@ -34,6 +35,7 @@ async function refresh(render = true) {
       if (state.role === "resident" && document.activeElement?.id === "message") {
         $(".resident-aside").outerHTML = residentAside();
         bindResidentTickets();
+        bindV2(openDialog,perform,refresh,shell);
       } else if (!["TEXTAREA", "INPUT", "SELECT"].includes(document.activeElement?.tagName)) shell();
     }
   } catch (error) {
@@ -46,10 +48,10 @@ async function refresh(render = true) {
 
 async function loadConversation() {
   state.conversation = null;
-  const id = sessionStorage.getItem(`slai-chat-${state.user.id}`);
-  if (id) {
-    try { state.conversation = await api(`/api/conversation?id=${encodeURIComponent(id)}`); }
-    catch { sessionStorage.removeItem(`slai-chat-${state.user.id}`); }
+  const id = localStorage.getItem(`slai-chat-${state.user.id}`);
+  if (id !== "new") {
+    try { state.conversation = await api(`/api/conversation?id=${encodeURIComponent(id || "")}`); }
+    catch { localStorage.removeItem(`slai-chat-${state.user.id}`); }
   }
 }
 
@@ -58,13 +60,18 @@ async function sendMessage(text) {
   const devicePicker = $("#report-device");
   const deviceId = devicePicker?.selectedOptions[0]?.hasAttribute("data-unlisted") ? "" : devicePicker?.value || undefined;
   if (devicePicker && ["确认派单", "帮我安排维修", "帮我派单", "/dispatch", "已恢复", "确认已恢复", "/resolved"].includes(text.trim())) {
-    if (!devicePicker.value) { toast("请选择报修设备，或选择设备未在清单中"); devicePicker.focus(); return; }
+    if (!devicePicker.value && devicePicker.options.length>3) { toast("请选择报修设备，或选择设备未在清单中"); devicePicker.focus(); return; }
   }
+  const retrySlot = `slai-retry-${state.user.id}`;
+  const fingerprint = JSON.stringify([state.conversation?.conversation_id || null,text,deviceId || null]);
+  const pending = JSON.parse(sessionStorage.getItem(retrySlot) || "null");
+  const key = pending?.fingerprint===fingerprint ? pending.key : crypto.randomUUID().replaceAll("-","");
+  sessionStorage.setItem(retrySlot,JSON.stringify({fingerprint,key}));
   state.sending = true; state.draft = text; shell();
   try {
-    state.conversation = await api("/api/chat", {message: text, device_id: deviceId, unit_id: state.unit, conversation_id: state.conversation?.conversation_id});
-    sessionStorage.setItem(`slai-chat-${state.user.id}`, state.conversation.conversation_id);
-    state.draft = "";
+    state.conversation = await api("/api/chat", {message: text, message_id:key, device_id: deviceId, unit_id: state.unit, conversation_id: state.conversation?.conversation_id});
+    localStorage.setItem(`slai-chat-${state.user.id}`, state.conversation.conversation_id);
+    sessionStorage.removeItem(retrySlot); state.draft = "";
     await refresh(false);
   } catch (error) { toast(error.message); }
   finally { state.sending = false; shell(); $("#message")?.focus(); }
@@ -72,11 +79,12 @@ async function sendMessage(text) {
 
 function newChat() {
   if (state.sending) return;
-  sessionStorage.removeItem(`slai-chat-${state.user.id}`); state.conversation = null; state.draft = ""; shell(); $("#message")?.focus();
+  sessionStorage.removeItem(`slai-retry-${state.user.id}`);
+  localStorage.setItem(`slai-chat-${state.user.id}`,"new"); state.conversation = null; state.draft = ""; shell(); $("#message")?.focus();
 }
 
 function openDialog(html) {
-  const dialog = $("#action-dialog"); dialog.innerHTML = `<div class="dialog-content">${html}</div>`;
+  const dialog = $("#action-dialog"); if (dialog.open) dialog.close(); dialog.innerHTML = `<div class="dialog-content">${html}</div>`;
   dialog.setAttribute("aria-label", $("h2", dialog)?.textContent || "工单操作");
   $("[data-close]", dialog)?.addEventListener("click", () => dialog.close());
   dialog.showModal();
@@ -89,40 +97,64 @@ async function perform(data, button) {
     $("#action-dialog").close();
     if (data.action === "note" || data.action === "resolve") delete state.notes[data.ticket_id];
     await refresh(false); shell();
-    toast(({hold:"已挂起工单", resume:"已恢复处理", review_close:"已关单", review_dispatch:"已派单", accept:"已接单，请及时安排上门", start:"已开始维修", resolve:"维修已完成，记录已保存", return:result.status === "AWAITING_REVIEW" ? "工单已退回，已转交管理员" : "已根据退单反馈重新派单", cancel:"本次报修已结束", note:"维修记录已保存"})[data.action]);
+    toast(({hold:"已挂起工单", resume:"已恢复处理", review_close:"已关单", review_dispatch:"已派单", accept:"已接单，请及时安排上门", start:"已开始维修", resolve:"维修已完成，记录已保存", return:({AWAITING_REVIEW:"工单已退回，已转交管理员",RETURN_REVIEWING:"工单已退回，正在复判",
+      AWAITING_ESTIMATE_CONFIRMATION:"已退回，等待住户确认预估报价",AWAITING_ACTUAL_CONFIRMATION:"已退回，等待住户确认实际报价",
+      PENDING_ACCEPTANCE:"已根据退单反馈重新派单",INCIDENT_PENDING:"已退回，等待群体事件处理"})[result.status] || "退单已记录", cancel:"本次报修已结束", note:"维修记录已保存"})[data.action] || "操作已保存");
   } catch (error) { toast(error.message); if (button) button.disabled = false; }
 }
 
 function reviewDialog(id) {
   const review = state.data.reviews.find(r => r.id === id);
+  const context = JSON.parse(review.evidence_json || "{}");
+  const ticket = state.data.tickets.find(t => t.id === review.ticket_id);
+  const diagnosisFee = ticket?.quotes.find(q => q.purpose==="DIAGNOSIS" && q.status==="CONFIRMED")?.resident_payable_cents || 0;
+  const canContinue = ticket?.return_count && ticket.diagnosis &&
+    ticket.quotes.some(q => q.quote_type==="ACTUAL" && ["CONFIRMED","NOT_REQUIRED"].includes(q.status));
   const returns = state.data.events.filter(e => review.ticket_id && e.ticket_id === review.ticket_id && ["return", "reject"].includes(e.detail.action));
-  const history = returns.map(e => `<li>${esc(state.data.return_reasons[e.detail.return_reason] || "历史退单")}${e.detail.note ? " · " + esc(e.detail.note) : ""}</li>`).join("");
-  openDialog(`<h2>处理人工复核</h2>${originalReport(review)}${history ? `<h3>维修工退回记录</h3><ol>${history}</ol>` : ""}<form id="review-form">
+  const history = returns.map(e => `<li>${time(e.created_at)} · ${esc(e.detail.technician_id || "")}
+    · ${esc(state.data.return_reasons[e.detail.return_reason] || "历史退单")} · ${esc(e.detail.note || "")}
+    ${(e.detail.attachments || []).map(a => `<a href="${photoURL(e.ticket_id,a.attachment_id)}" target="_blank" rel="noopener">查看现场图片</a>`).join(" ")}</li>`).join("");
+  openDialog(`<h2>处理人工复核</h2><p>人工诊断默认免费。填写诊断费后需住户先确认。正式维修使用独立实际报价。</p>${originalReport(review)}${review.ticket_id ? `<div class="v2-section"><p>自动问询 ${Number(context.inquiry_count || 0)} 轮 · ${esc(review.ticket_id)}</p>
+    ${context.summary ? `<p>取证摘要 · ${esc(context.summary)}</p>` : ""}
+    ${context.missing_information?.length ? `<p>待核实 · ${esc(context.missing_information.join("、"))}</p>` : ""}
+    <button class="text-button" data-audit="${esc(review.ticket_id)}">查看工单证据与版本</button></div>` : ""}${history ? `<h3>维修工退回记录</h3><ol>${history}</ol>` : ""}<form id="review-form">
     <label for="review-unit">房间</label><select id="review-unit" ${review.unit_id ? "disabled" : ""}><option value="">请选择</option>${state.data.units.map(u => `<option value="${esc(u.id)}" ${u.id === review.unit_id ? "selected" : ""}>${esc(u.id)}</option>`).join("")}</select>
     <label for="review-device">派单专业</label><select id="review-device"><option value="">请选择</option>${Object.entries(state.data.devices).map(([id,name]) => `<option value="${esc(id)}" ${id === review.device ? "selected" : ""}>${esc(name)}</option>`).join("")}</select>
+    <label>模拟上门诊断费（整数分，默认免费）<input type="number" id="diagnosis-fee" min="0" max="10000000" value="${diagnosisFee}"></label>
     <label for="review-assignee">维修工</label><select id="review-assignee"></select>
-    <label><input id="review-urgent" type="checkbox" ${review.urgent ? "checked disabled" : ""}> 紧急派单（满负荷时可挂起一张普通工单）</label>
+    <label><input id="review-urgent" type="checkbox" ${review.urgent ? "checked disabled" : ""}> 紧急优先入队</label>
+    <label>更正故障<select id="review-fault"><option value="">请选择</option>${state.data.fault_catalog.map(f => `<option value="${esc(f.id)}">${esc(f.name)}</option>`).join("")}</select></label>
+    <label>核实责任<select id="review-payer"><option value="">请选择</option><option value="PROPERTY">物业承担</option><option value="RESIDENT">住户承担</option><option value="WARRANTY">保修免费</option></select></label>
+    ${review.urgent ? '<label><input type="checkbox" id="safety-cleared"> 已核实现场安全，可交回自动流程</label>' : ""}
     <label for="review-note">处理说明</label><textarea id="review-note" required maxlength="2000"></textarea>
-    <div class="dialog-actions"><button type="button" class="button secondary" data-close>返回</button><button class="button secondary" value="review_close">关单</button><button class="button primary" value="review_dispatch">派单</button></div></form>`);
+    <div class="dialog-actions"><button type="button" class="button secondary" data-close>返回</button><button class="button secondary" value="review_close">关单</button><button class="button primary" value="review_dispatch">安排诊断</button>
+    ${canContinue ? '<button class="button secondary" value="review_continue_repair">沿用已确认方案并改派</button>' : ""}</div><div class="v2-actions">
+    <button class="button secondary compact" value="review_message">回复住户</button><button class="button secondary compact" value="review_correct">更正故障</button>
+    <button class="button secondary compact" value="review_responsibility">处理责任与报价</button><button class="button secondary compact" value="review_release">交回自动流程</button></div></form>`);
   function listWorkers() {
-    const unit = state.data.units.find(u => u.id === $("#review-unit").value);
-    const people = state.data.technicians.filter(t => t.available && t.region === unit?.region && t.skill === $("#review-device").value);
+    const excluded = new Set(returns.map(e => e.detail.technician_id));
+    const people = state.data.technicians.filter(t => !excluded.has(t.id) && t.skills?.[$("#review-device").value]);
     $("#review-assignee").innerHTML = `<option value="">按专业匹配</option>${people.map(t => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}`;
   }
   $("#review-unit").onchange = listWorkers;
   $("#review-device").onchange = listWorkers;
   listWorkers();
+  bindV2(openDialog,perform,refresh,shell);
   $("#review-form").onsubmit = event => {
     event.preventDefault();
     const action = event.submitter?.value;
     if (!action) return;
-    perform({action, review_id:id, device:$("#review-device").value, unit_id:$("#review-unit").value,
-             assignee:$("#review-assignee").value, urgent:$("#review-urgent").checked, note:$("#review-note").value}, event.submitter);
+    const continueRepair = action === "review_continue_repair";
+    perform({action:continueRepair?"review_dispatch":action, continue_repair:continueRepair, review_id:id, device:$("#review-device").value, unit_id:$("#review-unit").value,
+             assignee:$("#review-assignee").value, diagnosis_fee_cents:continueRepair?0:Number($("#diagnosis-fee").value || 0), fault_type:$("#review-fault").value, responsibility:$("#review-payer").value, safety_confirmed:$("#safety-cleared")?.checked??false, urgent:$("#review-urgent").checked, note:$("#review-note").value}, event.submitter);
   };
 }
 
 function actionDialog(action, ticketId) {
   const ticket = state.data.tickets.find(t => t.id === ticketId);
+  if (action === "return") {
+    return returnDialog(ticket);
+  }
   if (action === "hold") {
     openDialog(`<h2>挂起工单</h2><form id="hold-form"><label for="hold-note">挂起原因</label><textarea id="hold-note" required maxlength="2000" placeholder="例如：等住户确认上门时间"></textarea><div class="dialog-actions"><button type="button" data-close class="button secondary">返回</button><button class="button primary">确认挂起</button></div></form>`);
     $("#hold-form").onsubmit = event => {
@@ -135,17 +167,62 @@ function actionDialog(action, ticketId) {
     const note = state.notes[ticketId] ?? ticket.repair_content ?? "";
     if (!note.trim()) { toast("请先填写维修内容和处理结果"); $("#repair-note")?.focus(); return; }
   }
-  const title = {cancel:"结束本次报修", return:"退回维修工单", resolve:"确认完成维修"}[action];
-  const now = new Date(), local = new Date(+now - now.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
-  openDialog(`<div class="dialog-heading"><h2>${title}</h2><button class="icon-button" data-close aria-label="关闭弹窗">${icon("close")}</button></div><p class="dialog-description">${action === "cancel" ? "结束后将停止本次维修安排。如再次需要服务，可以新建报修。" : action === "return" ? (ticket.return_count ? "本次是第二次退回，将直接转交管理员。" : "智能体会结合住户原话与本次反馈，重新判断故障和派单专业。") : "确认维修已完成，保存维修内容和实际完成时间。"}</p><form id="action-form">${action === "return" ? `<label for="return-reason">退回原因（必选）</label><select id="return-reason" required><option value="">请选择原因</option>${Object.entries(state.data.return_reasons).map(([code, name]) => `<option value="${esc(code)}">${esc(name)}</option>`).join("")}</select>` : ""}${action === "resolve" ? `<div class="dialog-note">${esc(state.notes[ticketId] ?? ticket.repair_content)}</div><label for="completed-at">实际完成时间</label><input id="completed-at" type="datetime-local" step="1" required value="${local}" max="${local}">` : `<label for="action-note">${action === "return" ? "现场补充（选填）" : "结束原因（选填）"}</label><textarea id="action-note" rows="4" maxlength="2000" placeholder="${action === "return" ? "例如：需要其他专业人员处理，当前无法完成维修" : "例如：问题已自行解决"}"></textarea>`}<div class="dialog-actions"><button type="button" class="button secondary" id="dialog-back">暂不操作</button><button class="button ${action === "resolve" ? "primary" : "danger"}">${title}</button></div></form>`);
+  const title = {cancel:"结束本次报修", resolve:"确认完成维修"}[action];
+  const local = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 19);
+  openDialog(`<div class="dialog-heading"><h2>${title}</h2><button class="icon-button" data-close aria-label="关闭弹窗">${icon("close")}</button></div><p class="dialog-description">${action === "cancel" ? "结束后将停止本次维修安排。如再次需要服务，可以新建报修。" : "确认维修已完成，保存维修内容和实际完成时间。"}</p><form id="action-form">${action === "resolve" ? `<div class="dialog-note">${esc(state.notes[ticketId] ?? ticket.repair_content)}</div><label for="completed-at">实际完成时间（北京时间）</label><input id="completed-at" type="datetime-local" step="1" required value="${local}" max="${local}">` : `<label for="action-note">结束原因（选填）</label><textarea id="action-note" rows="4" maxlength="2000" placeholder="例如：问题已自行解决"></textarea>`}<div class="dialog-actions"><button type="button" class="button secondary" id="dialog-back">暂不操作</button><button class="button ${action === "resolve" ? "primary" : "danger"}">${title}</button></div></form>`);
   $("#dialog-back").onclick = () => $("#action-dialog").close();
   $("#action-form").onsubmit = event => {
     event.preventDefault();
     const data = {ticket_id: ticketId, action, 
       note: action === "resolve" ? (state.notes[ticketId] ?? ticket.repair_content ?? "") : $("#action-note").value};
-    if (action === "return") data.return_reason = $("#return-reason").value;
-    if (action === "resolve") data.completed_at = new Date($("#completed-at").value).toISOString();
+    if (action === "resolve") data.completed_at = new Date($("#completed-at").value + "+08:00").toISOString();
     perform(data, $("#action-form button[type=submit]") || $("#action-form .dialog-actions button:last-child"));
+  };
+}
+
+function returnDialog(ticket) {
+  const message = ticket.manual_dispatch || ticket.human_control ? "退回后由管理员重新协调。"
+    : ticket.return_count ? "本次退回将直接转交管理员。" : "退回后将结合工单证据重新评估和协调。";
+  openDialog(`<h2>退回工单</h2><p>${message}</p>
+    <form id="return-form">
+      <label for="return-reason">退回原因（必选）</label>
+      <select id="return-reason" name="reason" required><option value="">请选择</option>
+        ${Object.entries(state.data.return_reasons).map(([code,label]) => `<option value="${esc(code)}">${esc(label)}</option>`).join("")}
+      </select>
+      <label for="return-note">具体原因及现场说明（必填）</label>
+      <textarea id="return-note" name="note" rows="4" maxlength="2000" required></textarea>
+      <label><input name="scope_changed" type="checkbox"> 已发现维修方案或费用明细变化</label>
+      <label for="return-photo">补充现场图片（可选）</label><input type="file" id="return-photo" accept="image/jpeg,image/png" multiple>
+      <label><input name="consent" type="checkbox"> 同意将本次所选图片发给已配置的外部视觉模型，请避开无关个人信息。</label>
+      <p class="subtle">可上传最多 10 张 PNG 或 JPEG，每张最大 3 MiB。</p>
+      <div class="dialog-actions"><button type="button" class="button secondary" data-close>返回</button>
+        <button class="button danger">退回工单</button></div>
+    </form>`);
+  const uploaded = new Map();
+  $("#return-form").onsubmit = async event => {
+    event.preventDefault();
+    const button = event.submitter;
+    const form = new FormData(event.currentTarget);
+    const files = [...$("#return-photo").files];
+    const note = form.get("note").trim();
+    if (!note) { toast("请填写具体退单说明"); return; }
+    if (files.length>10) { toast("最多上传 10 张图片"); return; }
+    button.disabled = true;
+    try {
+      const attachmentIds = [];
+      for (const file of files) {
+        const key = `${file.name}:${file.size}:${file.lastModified}`;
+        if (!uploaded.has(key)) {
+          const image = await uploadPhoto(file,{ticket_id:ticket.id, purpose:"return", consent:form.has("consent")});
+          uploaded.set(key,image.attachment_id);
+        }
+        attachmentIds.push(uploaded.get(key));
+      }
+      await perform({action:"return",ticket_id:ticket.id,queue_item_id:ticket.queue.queue_item_id,
+        return_reason:form.get("reason"),note,scope_changed:form.has("scope_changed"),attachment_ids:attachmentIds},button);
+    } catch (error) {
+      toast(error.message); button.disabled = false;
+    }
   };
 }
 
@@ -166,7 +243,7 @@ function bind() {
   $("#chat-form")?.addEventListener("submit", event => {event.preventDefault(); sendMessage(state.draft);});
   document.querySelectorAll("[data-message]").forEach(button => button.onclick = () => sendMessage(button.dataset.message));
   document.querySelectorAll("[data-work-filter]").forEach(button => button.onclick = () => {state.workFilter = button.dataset.workFilter; shell();});
-  document.querySelectorAll("[data-work-ticket]").forEach(button => button.onclick = () => {state.workTicket = button.dataset.workTicket; shell();});
+  document.querySelectorAll("[data-work-ticket]").forEach(button => button.onclick = () => {state.workTicket = button.dataset.workTicket; if (button.closest(".queue-panel")) state.workFilter="all"; shell();});
   $("#repair-note")?.addEventListener("input", event => state.notes[event.target.dataset.ticket] = event.target.value);
   document.querySelectorAll("[data-review]").forEach(button => button.onclick = () => reviewDialog(button.dataset.review));
   document.querySelectorAll("[data-action]").forEach(button => button.onclick = () => {
@@ -181,12 +258,17 @@ function bind() {
   $("#period-filter")?.addEventListener("change", event => {state.period = event.target.value; shell();});
   $("#export")?.addEventListener("click", exportCSV);
   bindDetails();
+  bindV2(openDialog,perform,refresh,shell);
 }
 
 function bindDetails() {
   document.querySelectorAll("[data-detail]").forEach(button => button.onclick = () => {
     const ticket = state.data.tickets.find(t => t.id === button.dataset.detail);
-    openDialog(`<div class="dialog-heading"><div><h2>${esc(fault(ticket))}</h2><p class="mono subtle">${esc(ticket.id)}</p></div><button class="icon-button" data-close aria-label="关闭工单详情">${icon("close")}</button></div><div class="admin-ticket-detail">${residentTicket(ticket).replace(/<div class="card-bottom">[\s\S]*?<\/div>$/, "")}</div>`);
+    openDialog(`<div class="dialog-heading"><div><h2>${esc(fault(ticket))}</h2><p class="mono subtle">${esc(ticket.id)}</p></div><button class="icon-button" data-close aria-label="关闭工单详情">${icon("close")}</button></div><div class="admin-ticket-detail">${residentTicket(ticket).replace(/<div class="card-bottom">[\s\S]*?<\/div>$/, "")}<div class="v2-actions">${ticket.queue ? `<button class="button secondary compact" data-v2-action="reassign" data-id="${esc(ticket.id)}">改派</button>
+      ${["RUNNING","QUEUED"].includes(ticket.queue.status) ? `<button class="button secondary compact" data-v2-action="hold" data-id="${esc(ticket.id)}">确认可安全暂停</button>` : ""}
+      ${ticket.status==="ON_HOLD" ? `<button class="button secondary compact" data-v2-action="resume" data-id="${esc(ticket.id)}">恢复入队</button>` : ""}` : ""}
+      <button class="button secondary compact" data-v2-action="coordinate" data-id="${esc(ticket.id)}">转人工协调</button></div></div>`);
+    bindV2(openDialog,perform,refresh,shell);
   });
 }
 

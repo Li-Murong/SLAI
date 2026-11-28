@@ -1,3 +1,5 @@
 fault_type_id,symptom,display_name
 electrical_no_power,no_power,无电
+electrical_outage,outage,整屋停电
+electrical_electric_risk,electric_risk,疑似漏电
 electrical_other,other,其他

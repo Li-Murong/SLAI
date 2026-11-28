@@ -1,7 +1,8 @@
 employee_id,name,role,skill,region,qualified,available,eta_minutes,base_load,capacity
 admin,社区管理员,admin,,,,,,,
-A,维修员 A,technician,air_conditioner,A区,1,1,15,2,4
-B,维修员 B,technician,air_conditioner,A区,1,1,30,0,4
-C,维修员 C,technician,plumbing,A区,1,1,5,0,4
-D,维修员 D,technician,electrical,A区,1,1,25,0,2
-E,维修员 E,technician,air_conditioner,B区,1,0,12,0,4
+A,李师傅,technician,air_conditioner,A区,1,1,0,0,20
+B,张师傅,technician,air_conditioner,A区,1,1,0,0,20
+C,王师傅,technician,plumbing,A区,1,1,0,0,20
+D,陈师傅,technician,electrical,A区,1,1,0,0,20
+E,刘师傅,technician,lock,A区,1,1,0,0,20
+F,赵师傅,technician,plumbing,A区,1,1,0,0,20

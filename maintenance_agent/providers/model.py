@@ -4,7 +4,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from maintenance_agent.config import Provider
-from maintenance_agent.prompts import INSTRUCTIONS, REPORT_SCHEMA, TOOL_DESCRIPTIONS
+from maintenance_agent.prompts import INSTRUCTIONS, REPORT_SCHEMA, RETURN_CONTEXT, RETURN_REPORT_SCHEMA, TOOL_DESCRIPTIONS
 from maintenance.domain.models import Report
 from maintenance.domain.errors import ModelError
 
@@ -20,15 +20,19 @@ class Agent:
 
     def extract(self, messages: list[dict[str, str]]) -> Report:
         instructions = INSTRUCTIONS
+        schema = REPORT_SCHEMA
         if messages and messages[0]["role"] == "system":
-            instructions += "\n" + messages[0]["content"]
+            context = messages[0]["content"]
+            instructions += "\n" + context
+            if context.startswith(RETURN_CONTEXT):
+                schema = RETURN_REPORT_SCHEMA
             messages = messages[1:]
-        tools = [{"name": name, "description": description, "parameters": REPORT_SCHEMA}
+        tools = [{"name": name, "description": description, "parameters": schema}
                  for name, description in TOOL_DESCRIPTIONS.items()]
         if self.provider.name == "openai":
             payload = {
                 "instructions": instructions, "input": messages, "store": False,
-                "max_output_tokens": 512, "reasoning": {"effort": "none"},
+                "max_output_tokens": 1000, "reasoning": {"effort": "none"},
                 "tools": [{"type": "function", **tool, "strict": True} for tool in tools],
                 "tool_choice": "required",
                 "parallel_tool_calls": False,
@@ -36,7 +40,7 @@ class Agent:
         else:
             payload = {
                 "messages": [{"role": "system", "content": instructions}, *messages],
-                "max_tokens": 512, "thinking": {"type": "disabled"},
+                "max_tokens": 1000, "thinking": {"type": "disabled"},
                 "tools": [{"type": "function", "function": tool} for tool in tools],
                 "tool_choice": "auto",
             }

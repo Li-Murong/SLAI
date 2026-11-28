@@ -1,0 +1,5 @@
+fault_type_id,symptom,display_name
+water_heater_not_heating,not_heating,不加热
+water_heater_leak,leak,漏水
+water_heater_no_power,no_power,无电
+water_heater_other,other,其他

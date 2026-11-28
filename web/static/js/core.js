@@ -21,7 +21,7 @@ const icons = {
 };
 const icon = (name, cls = "") => `<svg class="icon ${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name] || icons.file}</svg>`;
 const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const activeStates = ["AWAITING_REVIEW", "UNASSIGNED", "PENDING_ACCEPTANCE", "ACCEPTED", "IN_PROGRESS", "ON_HOLD"];
+const activeStates = ["RETURN_REVIEWING","COLLECTING","SELF_SERVICE","AWAITING_ESTIMATE_CONFIRMATION","AWAITING_ACTUAL_CONFIRMATION","DIAGNOSING","INCIDENT_PENDING","AWAITING_REVIEW", "UNASSIGNED", "PENDING_ACCEPTANCE", "ACCEPTED", "IN_PROGRESS", "ON_HOLD"];
 const roles = {resident: ["住户报修", "chat", "RESIDENT SPACE"], technician: ["维修工作台", "wrench", "TECHNICIAN SPACE"], admin: ["运营管理", "grid", "OPERATIONS SPACE"]};
 const state = {
   data: null, user: null, csrf: "", role: "resident",
@@ -50,7 +50,7 @@ function dateValue(value) { return value ? new Date(value.includes("T") ? value 
 
 function time(value, compact = false) {
   const date = dateValue(value);
-  return date && !Number.isNaN(+date) ? date.toLocaleString("zh-CN", {month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", ...(compact ? {} : {year: "numeric"})}) : "—";
+  return date && !Number.isNaN(+date) ? date.toLocaleString("zh-CN", {timeZone:"Asia/Shanghai",month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", ...(compact ? {} : {year: "numeric"})}) : "—";
 }
 
 function badge(status) { return `<span class="badge ${esc(status.toLowerCase())}"><i></i>${esc(state.data.statuses[status] || status)}</span>`; }
@@ -70,6 +70,7 @@ function originalReport(record) {
 
 function eventLabel(event) {
   if (event.kind === "additional_report") return "住户补充了报修描述";
+  if (event.kind === "return_review") return "退单转人工复核";
   if (event.kind === "reassessed") return "智能体重新识别为 " + fault(event.detail);
   if (event.detail.action === "return" && event.detail.return_reason) return "维修工退回 · " + (state.data.return_reasons[event.detail.return_reason] || event.detail.return_reason);
   if (event.kind === "ESCALATED") return "已提交管理员复核";

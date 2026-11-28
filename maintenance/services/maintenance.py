@@ -6,7 +6,9 @@ from uuid import uuid4
 from maintenance.domain.constants import RETURN_REASONS, STATUSES
 from maintenance.domain.models import DEVICES, FAULT_TYPES, SYMPTOMS, Report, Session
 from maintenance.domain.identity import Principal
-from maintenance.domain.errors import AccessDenied
+from maintenance.domain.errors import AccessDenied, ModelError
+from maintenance.domain.rules import detect_hazard
+from maintenance.services.evidence import decode_image
 from maintenance.ports import ConversationRepository, MaintenanceRepository, ReportExtractor
 from maintenance_agent.workflow import Workflow
 from maintenance_agent.returns import return_ticket
@@ -21,10 +23,17 @@ class UnitAgent:
 
 
 class MaintenanceService:
-    def __init__(self, db: MaintenanceRepository, conversations: ConversationRepository,
-                 agent: ReportExtractor, provider: str = "demo"):
+    def __init__(
+        self,
+        db: MaintenanceRepository,
+        conversations: ConversationRepository,
+        agent: ReportExtractor,
+        provider: str = "demo",
+        vision=None,
+    ):
         self.db, self.conversations, self.agent = db, conversations, agent
         self.provider = provider
+        self.vision = vision
         self.lock = threading.Lock()
 
     @staticmethod
@@ -39,26 +48,62 @@ class MaintenanceService:
             if not user.unit_id:
                 raise AccessDenied("账号未绑定房号")
             scope["unit_id"] = user.unit_id
+            scope["owner_id"] = user.id
         elif user.role == "technician":
             if not user.technician_id:
                 raise AccessDenied("账号未绑定维修人员")
             scope["technician_id"] = user.technician_id
         room_devices = self.db.room_devices(user.unit_id) if user.role == "resident" else []
         room_types = {asset["device_type_id"] for asset in room_devices}
-        faults = {kind: [{"id": key, "symptom": symptom, "name": SYMPTOMS[symptom]}
-                         for key, (device, symptom) in FAULT_TYPES.items() if device == kind]
-                  for kind in sorted(room_types)}
-        return {**self.db.snapshot(**scope), "faults_by_device_type": faults, "room_devices": room_devices, "user": user.public(), "provider": self.provider,
-                "return_reasons": RETURN_REASONS, "statuses": STATUSES, "devices": DEVICES, "symptoms": SYMPTOMS}
+        faults = {
+            kind: [
+                {"id": key, "symptom": symptom, "name": SYMPTOMS[symptom]}
+                for key, (device, symptom) in FAULT_TYPES.items()
+                if device == kind
+            ]
+            for kind in sorted(room_types)
+        }
+        return {
+            **self.db.snapshot(**scope),
+            "faults_by_device_type": faults,
+            "room_devices": room_devices,
+            "user": user.public(),
+            "provider": self.provider,
+            "fault_catalog": [
+                {
+                    "id": key,
+                    "device": device,
+                    "symptom": symptom,
+                    "name": f"{DEVICES[device]} · {SYMPTOMS[symptom]}",
+                }
+                for key, (device, symptom) in FAULT_TYPES.items()
+            ],
+            "return_reasons": RETURN_REASONS,
+            "statuses": STATUSES,
+            "devices": DEVICES,
+            "symptoms": SYMPTOMS,
+        }
 
-    def conversation(self, conversation_id: str, user: Principal):
+    def conversation(self, conversation_id, user):
         self.require(user, "resident")
-        saved = self.conversations.get(conversation_id, user.id)
-        if not saved:
+        saved = (
+            self.conversations.get(conversation_id, user.id)
+            if conversation_id
+            else self.conversations.active(user.id)
+        )
+        if not saved and conversation_id:
             raise AccessDenied("会话不存在或无权访问，请新建报修")
+        if saved and saved["session"].get("ticket_id"):
+            ticket = self.db.get_ticket(saved["session"]["ticket_id"])
+            if ticket:
+                if ticket["human_control"]:
+                    saved["state"] = "ESCALATED"
+                elif saved["state"] == "ESCALATED":
+                    saved["state"] = "CLARIFYING" if ticket["status"] == "COLLECTING" else "FINISHED"
+                    saved["session"]["state"] = saved["state"]
         return saved
 
-    def chat(self, data, user: Principal):
+    def chat(self, data, user, *, attachment=None):
         self.require(user, "resident")
         text = data.get("message", "")
         unit = user.unit_id
@@ -66,88 +111,278 @@ class MaintenanceService:
             raise AccessDenied("不能为其他房号报修")
         if not isinstance(text, str) or not text.strip() or len(text) > 2000:
             raise ValueError("请输入 1–2000 字的报修描述")
-        if not isinstance(unit, str) or not self.db.get_unit(unit):
-            raise ValueError("请选择有效房号")
-        mentioned = re.findall(r"([A-Za-z0-9-]+)\s*房", text)
-        if any(value != unit for value in mentioned):
-            raise ValueError("描述中的房号与账号绑定房号不同，请核对报修信息")
-        conversation_id = data.get("conversation_id")
-        if conversation_id is not None and (not isinstance(conversation_id, str) or not re.fullmatch(r"[a-f0-9]{32}", conversation_id)):
-            raise ValueError("会话编号无效，请新建报修")
-        with self.lock:
-            conversation_id = conversation_id or uuid4().hex
-            if data.get("conversation_id"):
-                saved = self.conversation(conversation_id, user)
-                state = saved["session"]
-                state["report"] = Report.parse({**state["report"], "hazard_signals": list(state["report"]["hazard_signals"])})
-                session = Session(**state)
+        if not unit or not self.db.get_unit(unit):
+            raise AccessDenied("账号未绑定有效房间")
+        if any(value != unit for value in re.findall(r"([A-Za-z0-9-]+)\s*房", text)):
+            raise ValueError("描述中的房号与账号绑定房号不同")
+        cid, mid = data.get("conversation_id"), data.get("message_id")
+        for value in (cid, mid):
+            if value is not None and (not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{32}", value)):
+                raise ValueError("会话或消息编号无效")
+        with self.lock, self.db.atomic():
+            if mid and (prior := self.conversations.prior_request(user.id, mid)):
+                return self.conversation(prior, user)
+            if cid:
+                saved = self.conversation(cid, user)
+                values = dict(saved["session"])
+                values["report"] = Report.parse(values["report"])
+                session = Session(**values)
                 messages = saved["messages"]
+                if (
+                    not mid
+                    and not attachment
+                    and messages
+                    and messages[-2].get("content") == text
+                    and messages[-2].get("device_id") == data.get("device_id")
+                ):
+                    return saved
             else:
-                session = Session(report=Report(unit_id=unit),
-                                  messages=[{"role": "user", "content": f"当前房号为 {unit}房。"}])
+                cid = uuid4().hex
+                session = Session(
+                    report=Report(unit_id=unit),
+                    messages=[{"role": "user", "content": f"当前房号为 {unit}房。"}],
+                )
                 messages = []
-            workflow = Workflow(UnitAgent(self.agent, unit), self.db, session)
-            reply = workflow.handle(text, device_id=data.get("device_id"))
-            for entry in workflow.tools.trace:
-                if entry["tool"] == "get_ticket" and entry["data"]:
-                    ticket = entry["data"]
-                    existing = any(e["tool"] == "find_open_tickets" for e in workflow.tools.trace)
-                    prefix = "已找到同一故障的已有工单" if existing else "已为你登记工单"
-                    reply = f"{prefix} {ticket['id']}。\n当前状态：{STATUSES[ticket['status']]}。"
-                    if ticket["assignee"]:
-                        person = self.db.get_technician(ticket["assignee"])
-                        reply += f"\n维修人员：{person['name']}，派单时预计 {person['eta']} 分钟到场，实际时间以维修人员确认为准。"
-                    elif ticket["status"] == "UNASSIGNED":
-                        reply += "暂时没有匹配的可用维修人员，等待人工协调。"
-            reply = reply.replace("输入 /new 开始下一次报修", "点击「新建报修」开始下一次报修")
-            messages.extend([{"role": "user", "content": text}, {"role": "assistant", "content": reply}])
-            saved = {"conversation_id": conversation_id, "session": asdict(workflow.session),
-                     "messages": messages, "state": workflow.session.state}
-            saved["session"]["report"]["hazard_signals"] = list(workflow.session.report.hazard_signals)
-            self.conversations.save(conversation_id, unit, user.id, saved)
+            evidence = self.db.audit(session.ticket_id, user)["evidence"] if session.ticket_id else []
+            if attachment:
+                if not session.ticket_id:
+                    ticket = self.db.receive_report(session.request_id, session.report, user.id)
+                    session.ticket_id = ticket["id"]
+                image = self.db.save_image(
+                    session.ticket_id, user, *attachment, conversation_id=cid, note=text
+                )
+                evidence.append(image)
+            workflow = Workflow(
+                UnitAgent(self.agent, unit),
+                self.db,
+                session,
+                actor=user.id,
+                conversation_id=cid,
+                evidence=evidence,
+            )
+            if attachment and attachment[2].get("potential_hazards"):
+                reply = workflow._escalate("图片显示疑似安全风险", "SAFETY", urgent=True)
+            else:
+                reply = workflow.handle(
+                    text,
+                    device_id=data.get("device_id"),
+                    attachment_only=bool(attachment and text == "上传故障图片"),
+                    message_id=f"{user.id}:{mid}" if mid and not attachment else None,
+                    auditable=not attachment,
+                )
+            if attachment and attachment[2]["status"] != "ANALYZED":
+                reply = (
+                    "图片已保存，"
+                    + (
+                        "视觉识别失败。"
+                        if attachment[2]["status"] == "FAILED"
+                        else "本次未进行外部视觉识别。"
+                    )
+                    + reply
+                )
+            session = workflow.session
+            current = self.db.get_ticket(session.ticket_id) if session.ticket_id else None
+            if current:
+                self.db.log_message(current["id"], cid, "assistant", "agent", reply)
+                if current["status"] in {
+                    "COLLECTING",
+                    "SELF_SERVICE",
+                    "AWAITING_ESTIMATE_CONFIRMATION",
+                    "AWAITING_REVIEW",
+                }:
+                    self.db.capture_inquiry(
+                        current["id"],
+                        {
+                            key: getattr(session, key)
+                            for key in (
+                                "inquiry_count",
+                                "max_inquiry_rounds",
+                                "confirmed_facts",
+                                "missing_information",
+                                "asked_questions",
+                                "escalation_reason",
+                            )
+                        },
+                    )
+            messages.extend(
+                [
+                    {
+                        "role": "user",
+                        "content": text,
+                        "device_id": data.get("device_id"),
+                        **(
+                            {"attachment_id": image["attachment_id"], "ticket_id": image["ticket_id"]}
+                            if attachment
+                            else {}
+                        ),
+                    },
+                    {"role": "assistant", "content": reply},
+                ]
+            )
+            saved = {
+                "conversation_id": cid,
+                "session": asdict(session),
+                "messages": messages,
+                "state": session.state,
+            }
+            saved["session"]["report"]["hazard_signals"] = list(session.report.hazard_signals)
+            self.conversations.save(cid, unit, user.id, saved)
+            if mid:
+                self.conversations.record_request(user.id, mid, cid)
             return saved
 
-    def action(self, data, user: Principal):
-        self.require(user, "resident", "technician", "admin")
-        ticket_id, action = data.get("ticket_id"), data.get("action")
-        note = data.get("note", "")
-        if action in ("review_dispatch", "review_close"):
-            self.require(user, "admin")
-            review_id = data.get("review_id")
-            if not isinstance(review_id, str) or not isinstance(note, str) or not 1 <= len(note.strip()) <= 2000:
-                raise ValueError("请选择复核事项并填写处理说明")
-            device, unit = data.get("device"), data.get("unit_id")
-            assignee = data.get("assignee")
-            urgent = data.get("urgent", False)
-            if not isinstance(urgent, bool) or any(v is not None and not isinstance(v, str) for v in (device, unit, assignee)):
-                raise ValueError("复核参数无效")
-            return self.db.decide_review(review_id, action, user.id, note.strip(), device=device, unit_id=unit, urgent=urgent, assignee=assignee)
+    def upload(self, data, user):
         self.require(user, "resident", "technician")
-        if not isinstance(ticket_id, str) or not isinstance(action, str) or not isinstance(note, str) or len(note) > 2000:
-            raise ValueError("工单参数无效，记录不得超过 2000 字")
+        note = data.get("note", "")
+        if not isinstance(note, str) or len(note) > 2000 or type(data.get("consent", False)) is not bool:
+            raise ValueError("图片说明或授权格式无效")
+        tid = data.get("ticket_id")
+        if user.role == "technician":
+            self.db.audit(tid, user)
+        elif data.get("conversation_id"):
+            self.conversation(data["conversation_id"], user)
+        raw, mime = decode_image(data.get("image"))
+        analysis = {"status": "NOT_CONFIGURED" if not self.vision else "NO_CONSENT"}
+        if self.vision and data.get("consent") is True:
+            try:
+                analysis = self.vision.analyze(raw, mime)
+            except ModelError:
+                analysis = {"status": "FAILED"}
+        if user.role == "resident":
+            return self.chat(
+                {**data, "message": note or "上传故障图片"}, user, attachment=(raw, mime, analysis)
+            )
+        with self.db.atomic():
+            image = self.db.save_image(tid, user, raw, mime, analysis, note=note)
+            ticket = self.db.get_ticket(tid)
+            if analysis.get("potential_hazards") or detect_hazard(note):
+                self.db.escalate_to_human(
+                    ticket["request_id"],
+                    "现场图片或补充说明显示安全风险",
+                    Report(unit_id=ticket["unit_id"]),
+                    ticket["original_text"] or "",
+                    True,
+                    category="SAFETY",
+                    ticket_id=tid,
+                )
+            elif analysis.get("visible_damage") and not ticket["human_control"] and data.get("purpose") != "return":
+                self.db.reassess_open_ticket(
+                    tid, ticket["original_text"] or "", self.db.audit(tid, user)["evidence"], Report()
+                )
+            return image
+
+    def action(self, data, user):
+        self.require(user, "resident", "technician", "admin")
+        tid, action, note = data.get("ticket_id"), data.get("action"), data.get("note", "")
+        if not isinstance(action, str) or not isinstance(note, str) or len(note) > 2000:
+            raise ValueError("操作参数无效，说明不得超过 2000 字")
         note = note.strip()
-        if action in {"resolve", "note", "hold"} and not note:
-            raise ValueError("请填写维修内容或操作原因")
-        ticket = self.db.get_ticket(ticket_id)
+        if action.startswith(("review_", "incident_")):
+            self.require(user, "admin")
+            if not note:
+                raise ValueError("请填写处理说明")
+            device, unit, assignee = (data.get(key) or None for key in ("device", "unit_id", "assignee"))
+            urgent = data.get("urgent", False)
+            if type(urgent) is not bool or any(
+                v is not None and not isinstance(v, str) for v in (device, unit, assignee)
+            ):
+                raise ValueError("人工协调参数无效")
+            if action.startswith("review_") and isinstance(data.get("review_id"), str):
+                return self.db.decide_review(
+                    data["review_id"],
+                    action,
+                    user.id,
+                    note,
+                    device=device,
+                    unit_id=unit,
+                    urgent=urgent,
+                    assignee=assignee,
+                    options=data,
+                )
+            if action in {
+                "incident_confirm",
+                "incident_dismiss",
+                "incident_dispatch",
+                "incident_resolve",
+            } and isinstance(data.get("incident_id"), str):
+                return self.db.update_incident(data["incident_id"], action, user.id, note, assignee)
+            raise ValueError("人工操作无效")
+        if not isinstance(tid, str):
+            raise ValueError("工单编号无效")
+        ticket = self.db.get_ticket(tid)
         if not ticket:
             raise ValueError("工单不存在")
+        options = {**data, "role": user.role}
+        allowed = {
+            "resident": {"cancel", "quote_confirm", "quote_dispute", "message"},
+            "technician": {
+                "accept",
+                "start",
+                "resolve",
+                "return",
+                "note",
+                "hold",
+                "resume",
+                "duration",
+                "diagnose",
+            },
+            "admin": {"hold", "resume", "duration", "message", "coordinate", "reassign"},
+        }[user.role]
+        if action not in allowed:
+            raise AccessDenied("当前账号没有此操作权限")
+        if (
+            action in {"resolve", "note", "hold", "message", "diagnose", "coordinate", "reassign"}
+            and not note
+        ):
+            raise ValueError("请填写操作说明")
         if user.role == "resident":
-            if action != "cancel" or ticket["unit_id"] != user.unit_id:
-                raise AccessDenied("仅可结束本人房号的报修")
-            if "unit_id" in data and data["unit_id"] != user.unit_id:
-                raise AccessDenied("无法操作其他房号的工单")
-            return self.db.update_ticket(ticket_id, action, unit_id=user.unit_id, note=note, actor_id=user.id)
-        if action not in {"accept", "start", "resolve", "return", "note", "hold", "resume"}:
-            raise AccessDenied("维修工不能执行此操作")
-        if ticket["assignee"] != user.technician_id or ("technician_id" in data and data["technician_id"] != user.technician_id):
-            raise AccessDenied("仅可操作分配给本人的工单，工单可能已改派")
-        if action == "return":
-            return return_ticket(self.db, self.agent, ticket, user.technician_id, user.id, data.get("return_reason"), note)
+            if (
+                ticket["unit_id"] != user.unit_id
+                or ticket["owner_id"] not in {None, user.id}
+                or data.get("unit_id", user.unit_id) != user.unit_id
+            ):
+                raise AccessDenied("无权操作此工单")
+            if action == "message" and detect_hazard(note):
+                with self.db.atomic():
+                    result = self.db.update_ticket(
+                        tid, action, note=note, unit_id=user.unit_id, actor_id=user.id, options=options
+                    )
+                    self.db.escalate_to_human(
+                        ticket["request_id"],
+                        "住户补充紧急信号",
+                        Report(unit_id=user.unit_id),
+                        ticket["original_text"] or "",
+                        True,
+                        category="SAFETY",
+                        ticket_id=tid,
+                    )
+                    return self.db.get_ticket(result["id"])
+        if user.role == "technician":
+            if data.get("technician_id", user.technician_id) != user.technician_id:
+                raise AccessDenied("仅可操作分配给本人的工单，工单可能已改派")
+            if action == "return":
+                return return_ticket(
+                    self.db, self.agent, ticket, user.technician_id, user.id, data.get("return_reason"), note,
+                    attachments=data.get("attachment_ids", []), scope_changed=data.get("scope_changed", False),
+                    queue_item_id=data.get("queue_item_id"),
+                )
+            if ticket["assignee"] != user.technician_id:
+                raise AccessDenied("仅可操作分配给本人的工单，工单可能已改派")
+        if action in {"coordinate", "reassign"}:
+            return self.db.coordinate_ticket(
+                tid, action, user.id, note, data.get("assignee"), data.get("urgent", False)
+            )
         completed_at = data.get("completed_at")
         if completed_at is not None and (not isinstance(completed_at, str) or len(completed_at) > 40):
             raise ValueError("完成时间格式无效")
-        try:
-            return self.db.update_ticket(ticket_id, action, note=note, technician_id=user.technician_id,
-                                         completed_at=completed_at, actor_id=user.id)
-        except (TypeError, OverflowError):
-            raise ValueError("完成时间格式无效") from None
+        return self.db.update_ticket(
+            tid,
+            action,
+            note=note,
+            actor_id=user.id,
+            options=options,
+            minutes=data.get("minutes"),
+            completed_at=completed_at,
+            technician_id=user.technician_id if user.role == "technician" else None,
+            unit_id=user.unit_id if user.role == "resident" else None,
+        )

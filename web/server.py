@@ -6,6 +6,7 @@ from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+from threading import Event, Thread
 
 from maintenance.services.auth import AuthService
 from maintenance.services.maintenance import MaintenanceService
@@ -19,6 +20,7 @@ from storage.sqlite.database import Database
 from storage.passwords import PBKDF2Passwords
 from maintenance_agent.providers.demo import DemoAgent
 from maintenance_agent.providers.model import Agent
+from maintenance_agent.providers.vision import Vision
 
 STATIC = Path(__file__).with_name("static")
 PORTALS = {"resident", "staff"}
@@ -70,7 +72,7 @@ class Handler(BaseHTTPRequestHandler):
         # A manifest avoids exposing arbitrary files or secrets through path traversal.
         files = {"/assets/style.css": ("style.css", "text/css"),
                  "/assets/login.css": ("login.css", "text/css")}
-        for module in ("app", "core", "resident", "technician", "admin", "login"):
+        for module in ("app", "core", "resident", "technician", "admin", "login", "v2"):
             files[f"/assets/js/{module}.js"] = (f"js/{module}.js", "text/javascript")
         if path not in files:
             return self.respond(404, {"error": "文件不存在"})
@@ -114,6 +116,12 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == f"/{portal}/api/conversation":
                 query = parse_qs(url.query)
                 return self.respond(200, self.server.application.conversation(query.get("id", [""])[0], session.user))
+            if url.path == f"/{portal}/api/audit":
+                ticket_id = parse_qs(url.query).get("ticket_id", [""])[0]
+                return self.respond(200, self.server.application.db.audit(ticket_id, session.user))
+            if len(parts) == 5 and parts[1:3] == ["api","evidence"]:
+                image = self.server.application.db.read_image(parts[3],parts[4],session.user)
+                return self.respond(200,image["content"],image["mime_type"])
             self.respond(404, {"error": "接口不存在"})
         except AuthenticationRequired as exc:
             self.respond(401, {"error": str(exc)})
@@ -132,7 +140,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get_content_type() != "application/json":
                 raise ValueError("请使用 JSON 请求")
             length = int(self.headers.get("Content-Length", "0"))
-            if not 1 <= length <= 16384:
+            limit = 4210000 if urlparse(self.path).path in {f"/{p}/api/upload" for p in PORTALS} else 16384
+            if not 1 <= length <= limit:
                 raise ValueError("请求大小无效")
             data = json.loads(self.rfile.read(length))
             if not isinstance(data, dict):
@@ -154,6 +163,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200, {"ok": True}, headers={"Set-Cookie": self.cookie(portal)})
             if route == "chat":
                 result = self.server.application.chat(data, session.user)
+            elif route == "upload":
+                result = self.server.application.upload(data, session.user)
             elif route == "action":
                 result = self.server.application.action(data, session.user)
             else:
@@ -173,7 +184,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def make_server(db, provider="demo", port=8000, *, secure_cookies=False):
     agent = DemoAgent() if provider == "demo" else Agent(load_provider(provider))
-    application = MaintenanceService(db, SQLiteConversations(db), agent, provider)
+    application = MaintenanceService(db, SQLiteConversations(db), agent, provider, Vision.configured())
     auth = AuthService(SQLiteAccounts(db), PBKDF2Passwords())
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     server.application, server.auth, server.secure_cookies = application, auth, secure_cookies
@@ -198,11 +209,23 @@ def main():
         parser.exit(1, f"启动失败：{exc}\n")
     base = f"http://127.0.0.1:{server.server_port}"
     print(f"住户登录：{base}/resident/login\n员工登录：{base}/staff/login", flush=True)
+    stopped = Event()
+
+    def maintenance():
+        while not stopped.wait(60):
+            try:
+                db.archive_self_service()
+            except StorageError:
+                print("周期归档暂时失败，下一周期重试", flush=True)
+
+    worker = Thread(target=maintenance, daemon=True)
+    worker.start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        stopped.set()
         server.server_close()
 
 

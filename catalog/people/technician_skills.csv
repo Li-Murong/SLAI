@@ -1,0 +1,11 @@
+skill_id,technician_id,device_type_id,qualification,warranty_eligible
+A-air_conditioner,A,air_conditioner,GENERAL,0
+B-air_conditioner,B,air_conditioner,GENERAL,1
+B-water_heater,B,water_heater,WATER_HEATER,1
+C-plumbing,C,plumbing,GENERAL,1
+D-electrical,D,electrical,ELECTRICAL,1
+D-water_heater,D,water_heater,WATER_HEATER,1
+E-lock,E,lock,GENERAL,1
+F-plumbing,F,plumbing,GENERAL,1
+F-electrical,F,electrical,ELECTRICAL,1
+F-lock,F,lock,GENERAL,1

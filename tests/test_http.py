@@ -1,4 +1,8 @@
 """Real HTTP integration tests against an isolated loopback server and SQLite DB."""
+import base64
+from io import BytesIO
+from PIL import Image
+
 import http.client
 import json
 import threading
@@ -43,7 +47,9 @@ class HTTPTests(unittest.TestCase):
     def setUp(self):
         self.server.auth.failures.clear()
         with self.db.connection(write=True) as conn:
-            for table in ("login_sessions", "web_conversations", "events", "assignments", "tickets"):
+            for table in ("login_sessions","web_chat_requests","web_conversations","incident_reports","group_incidents","fault_reports",
+                          "ticket_messages","ticket_images","audit_pending","quotes","assessments","technician_queue",
+                          "reviews","events","assignments","tickets"):
                 conn.execute(f"DELETE FROM {table}")
 
     def request(self, path, data=None, session=None, extra_headers=None):
@@ -56,7 +62,8 @@ class HTTPTests(unittest.TestCase):
         response = conn.getresponse()
         status, received, body = response.status, dict(response.getheaders()), response.read()
         conn.close()
-        parsed = json.loads(body) if "application/json" in received.get("Content-Type", "") else body.decode()
+        content_type = received.get("Content-Type", "")
+        parsed = json.loads(body) if "application/json" in content_type else body if content_type.startswith("image/") else body.decode()
         return status, received, parsed
 
     def login(self, username):
@@ -101,7 +108,7 @@ class HTTPTests(unittest.TestCase):
         self.assertTrue(all(e["ticket_id"] == ticket["id"] for e in resident_data["events"]))
         self.assertEqual(len(self.request("/staff/api/snapshot", session=self.login("admin"))[2]["tickets"]), 2)
         self.assertEqual(len(self.request("/staff/api/snapshot", session=self.login("techa"))[2]["tickets"]), 1)
-        self.assertEqual(self.request("/staff/api/snapshot", session=self.login("techb"))[2]["tickets"], [])
+        self.assertEqual([t["unit_id"] for t in self.request("/staff/api/snapshot", session=self.login("techb"))[2]["tickets"]], ["401"])
 
     def test_forged_identity_and_role_actions_are_rejected(self):
         resident, other, worker = self.login("resident302"), self.login("resident401"), self.login("techb")
@@ -117,12 +124,31 @@ class HTTPTests(unittest.TestCase):
     def test_authenticated_lifecycle_and_log_ownership(self):
         resident, worker = self.login("resident302"), self.login("techa")
         ticket = self.create_ticket(resident)
-        for action in ("accept", "start", "note", "resolve"):
-            status, _, result = self.request("/staff/api/action", {"ticket_id": ticket["id"], "action": action, "note": "检查并清洁滤网，恢复正常"}, worker)
+        diagnosis = {"fault_type":"air_conditioner_not_cooling","cause":"滤网积灰","plan":"清洁",
+                     "minutes":35,"line_items":{"visit_fee_cents":3000,"labor_fee_cents":8000,"parts_fee_cents":0}}
+        for action in ("accept", "start", "diagnose", "start", "note", "resolve"):
+            status, _, result = self.request("/staff/api/action", {"ticket_id": ticket["id"], "action": action,
+                "note": "检查并清洁滤网，恢复正常", **(diagnosis if action == "diagnose" else {})}, worker)
             self.assertEqual(status, 200, result)
         snapshot = self.request("/resident/api/snapshot", session=resident)[2]
         self.assertEqual(snapshot["tickets"][0]["status"], "RESOLVED")
         self.assertEqual(snapshot["events"][-1]["detail"]["actor_id"], "techa")
+
+    def test_evidence_http_routes_require_work_order_access(self):
+        resident,other = self.login("resident302"),self.login("resident401")
+        _,_,chat = self.request("/resident/api/chat",{"message":"空调坏了"},resident)
+        png = BytesIO()
+        Image.new("RGB",(10,10)).save(png,"PNG")
+        status,_,uploaded = self.request("/resident/api/upload",{
+            "image":base64.b64encode(png.getvalue()).decode(),"conversation_id":chat["conversation_id"]},resident)
+        self.assertEqual(status,200,uploaded)
+        message = uploaded["messages"][-2]
+        path = f"/resident/api/evidence/{message['ticket_id']}/{message['attachment_id']}"
+        self.assertEqual(self.request(path,session=resident)[0],200)
+        self.assertEqual(self.request(path,session=other)[0],403)
+        audit = f"/resident/api/audit?ticket_id={message['ticket_id']}"
+        self.assertEqual(self.request(audit,session=other)[0],403)
+        self.assertEqual(self.request(audit,session=resident)[0],200)
 
     def test_csrf_origin_and_content_type_checks(self):
         resident = self.login("resident302")

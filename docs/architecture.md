@@ -1,107 +1,64 @@
-# 模块结构与接口
+# SLAI V2 架构与业务状态
 
-采用分层的模块化单体：同一进程内通过 Python `Protocol` 接口调用，浏览器通过 JSON HTTP API 调用服务。保留单个 SQLite 数据库和标准库运行方式，后续更换数据库或模型时无需改写业务流程。
+保留 Python 模块化单体、SQLite、CSV 基础数据、JSON 业务规则、三端账户体系和 CLI。模型提供语义理解和建议，领域服务核验设备、安全、授权、责任、报价和调度。网页使用现有原生 JavaScript 和 CSS。
 
-```text
-SLAI/
-├── catalog/                房间、员工、设备、按设备分类的故障、schemas/ 数据字典
-├── rules/                  安全、排查、派单参数（JSON）
-├── maintenance_agent/      对话工作流、工具、提示词、模型接入、旧命令转发
-├── maintenance/
-│   ├── domain/             业务模型、规则执行、派单评分
-│   ├── services/           报修与认证服务
-│   └── ports.py            仓储、密码和模型提取接口
-├── storage/                CSV 目录读取、SQLite 适配器、账号初始化
-├── web/                    HTTP 入口、静态资源、三种角色的界面
-├── cli/                    命令行报修和离线验证
-├── data/                   原型当前使用的本地运行数据
-├── tests/
-└── docs/
-```
+| 层 | 工作范围 |
+|---|---|
+| `web/` | 登录、CSRF、角色路由、聊天、工单操作、限长图片上传、权限校验后的证据读取 |
+| `maintenance/services/` | 用户角色边界、会话恢复、消息幂等、图片解码与外部视觉授权 |
+| `maintenance_agent/` | 有限的结构化提取、故障范围识别、台账及手册反馈、有效追问、退单复判 |
+| `maintenance/domain/` | 安全规则、责任判定、维修工与任务实体、技能与可用时间计算 |
+| `storage/sqlite/` | 工单、队列、责任及报价版本、群体事件、审计投影与兼容迁移 |
 
-房间、员工和设备数据由存储适配器装入当前演示库，故障目录供助手和住户界面共同读取。规则修改后重启生效。字段定义见[存量数据字典](../catalog/schemas/README.md)。
-
-实训阶段再确定增量数据的存储介质和格式。如果每张工单对应一个文件，建议使用 `data/incremental/YYYY/MM/DD/<住户ID或房间ID>_<工单号>`。日期取创建日期，示例为 `data/incremental/2026/11/28/302_T-00123`。当前原型继续使用已有数据库，增量路径仅作命名约定。
-
-## 调用关系
+## 工单及报价状态
 
 ```mermaid
 flowchart LR
-    UI[住户 / 员工网页] --> HTTP[HTTP 路由与会话校验]
-    HTTP --> Auth[AuthService]
-    HTTP --> Service[MaintenanceService]
-    Auth --> Accounts[AccountRepository / PasswordHasher]
-    Service --> Workflow[Workflow / Tools]
-    Service --> Conversations[ConversationRepository]
-    Service --> Repairs[MaintenanceRepository]
-    Workflow --> Repairs
-    Workflow --> Extractor[ReportExtractor]
-    Accounts --> SQLite[SQLite / PBKDF2 实现]
-    Conversations --> SQLite
-    Repairs --> SQLite
-    Extractor --> Models[OpenAI / DeepSeek / 离线演示]
+    C["收集信息"] --> S["客户自处理"]
+    S --> F["确认恢复 / 72 小时归档"]
+    S --> C
+    C --> H["人工处理"]
+    H --> C
+    C --> E["待预估价格确认"]
+    C --> P["待接单"]
+    E --> P
+    H --> P
+    P --> A["已接单 / 等待队列"]
+    A --> D["现场诊断"]
+    D --> Q["待实际报价确认"]
+    D --> A
+    Q --> A
+    A --> R["正式维修"]
+    R --> F
+    C --> I["等待群体事件处理"]
+    I --> H
+    I --> F
 ```
 
-`maintenance/ports.py` 定义模块契约。`maintenance/services/` 只依赖领域模型和接口，不编写 SQL，不依赖具体 SQLite、HTTP 或模型 SDK。`web/server.py` 是组装入口，将实际实现注入应用服务：
+- `Session.state` 负责对话。工单状态表示业务流转，`human_control` 表示管理员持有处理权。SQLite 队列状态负责资源占用。
+- 工单有效受理即创建。安全规则先行，人身或财产危险提示独立于费用流程。已知设备可继续追问，目录外、冲突、无法解析和无合格人员可直接送人工。
+- 问询由后端核验房号、专业、症状和资产。模型建议必须匹配后端允许的问题，并避开历史问题。第 5 个问题收到有效回复后重新做充分性校验。报价操作、进度查询、上传动作与消息重试独立处理。
+- 自处理归档在启动、查询和 Web 轻量周期检查中执行。只更新到期且仍处于 `SELF_SERVICE` 的工单。无反馈归档写入 `SELF_SERVICE_TIMEOUT`。
+- 责任版本区分初步和现场判断。住户清楚陈述人为损坏时可用于责任判断，图片只作为可观察证据。保修检查使用设备记录、覆盖范围、有效期和人为损坏事实。
+- 预估与实际报价各自有独立版本。居民确认为当前报价编号、版本、金额及本人授权的组合。责任反转、重新报价或更改收费范围会使原确认失效。物业及保修的报价也保留明细。
+- 诊断排队使用目录诊断工时，未知故障保留 20 模拟分钟。结束诊断后才排正式维修。等待实际确认期间会保存维修任务与报价，但不占可执行队列。人工诊断默认免费，管理员可明确设置模拟诊断费。收费诊断生成单独授权，未获确认不入队。
 
-```python
-application = MaintenanceService(
-    db,                         # 实现 MaintenanceRepository
-    SQLiteConversations(db),    # 实现 ConversationRepository
-    agent,                      # 实现 ReportExtractor
-    provider,
-)
-auth = AuthService(SQLiteAccounts(db), PBKDF2Passwords())
-```
+## 调度和群体事件
 
-新增模型只需实现 `extract(messages) -> Report`；新增存储实现需满足对应 Repository 接口。工作流收到的存储异常统一为 `StorageError`，无需识别数据库驱动的异常类型。接口是进程内的类型契约，不增加模块间 HTTP 网络调用。
+`Technician` 从同一个 SQLite 读取快照恢复当前任务、待执行任务、挂起和等待费用确认的任务。筛选依次检查专业、资质、保修服务资格及退单历史。按当前任务预计剩余秒数，加上排在新任务前的可执行项，选择预计最早开始的人。相同等待以编号排序。队列按优先级降序、序号升序排列。开始任务要求队首、允许的业务状态和空出的执行资源。
 
-## 登录入口与权限
+任务工作秒数由已积累秒数和本次运行起点合成。工时覆盖值只减少后续实际执行的秒数，暂停期间不计时。超时后仍显示正在执行，默认采用 10 个模拟分钟保守估计。紧急任务可优先排队，管理员可确认安全后暂停当前执行项，恢复时重新进入队列。
 
-| 入口 / 工作台 | 允许角色 | 数据及操作范围 |
-| --- | --- | --- |
-| `/resident/login` → `/resident/app` | 住户 | 账号绑定房号的工单；本人账号的报修会话；发起报修、结束报修 |
-| `/staff/login` → `/staff/technician` | 维修工 | 当前分配给本人的工单；接单、开工、维修记录、完工、退单 |
-| `/staff/login` → `/staff/admin` | 管理员 | 人工复核事项的派单与关单，全部工单、日志、数据分析与 CSV 导出 |
+`fault_reports` 在识别到整户停水或停电时立即登记，无需先授权派单。同楼栋同类报告按十分钟窗口统计不同房间。事件达到阈值后复用现有未关闭事件。已在处置的个人工单保留。管理员可核实或排除并恢复受影响普通流程。
 
-这些是同一服务下不同路径的网址，不是三个公网域名。角色来自账号记录，前端不提供角色、房号或维修工身份切换器。旧的 `/#admin` 等 hash 入口和 `/api/*` 匿名接口已关闭。CLI 保留为可信本机管理工具。
+## 退单复判
 
-住户以绑定房号为工单可见范围，因此同一房号的合法账号可查看该房号工单；聊天历史额外按账号隔离。迁移的旧工单保留并按房号可见，旧匿名会话不会自动归属任何新账号。
+退单提交绑定原工单和有效队列项。第一笔 SQLite 事务校验身份、状态与附件，累计退单次数，把原分配记为 `REJECTED`，把任务记为 `RETURNED`，保存已投入工时及退单审计。首次自动退单进入 `RETURN_REVIEWING`，模型调用期间原队列可处理后续任务。人工派单退回、第二次退回及已发现安全风险的退回直接进入人工处理。
 
-## HTTP 接口
+复判使用原对话、台账及保修、图片观察和已保存的现场反馈。第二笔事务提交复判结果、责任版本、报价更新和新队列任务，核对工单仍处于本次复判状态。复判失败、证据冲突、无人匹配或复判期间收到新证据时升级人工。复判中断超过两分钟后由应用检查转人工。同一队列项的网络重试命中已有退单事件。
 
-将下表的 `{portal}` 替换为 `resident` 或 `staff`。服务端根据该路径选择对应的会话 Cookie。
+方案或费用范围变化时归档旧授权，由当前目录和现场诊断生成新报价。只更换人员且正式维修规则和报价仍适用时，保留当前报价及真实剩余工时，按已核实的维修任务改派。未确认的住户实际报价继续等待确认，期间不占用任何维修工队列。
 
-| 方法 | 路径 | 请求 / 结果 |
-| --- | --- | --- |
-| POST | `/{portal}/api/login` | `username`、`password`；返回账号公开信息、CSRF token，并设置会话 Cookie |
-| GET | `/{portal}/api/session` | 返回当前账号、CSRF token 和会话过期时间 |
-| POST | `/{portal}/api/logout` | 撤销当前入口会话，删除 Cookie |
-| GET | `/{portal}/api/snapshot` | 返回已按账号权限过滤的工单、事件、房号、人员及字典，住户另可查看本房设备及适用故障 |
-| POST | `/resident/api/chat` | `message`，可选 `conversation_id` 和确认派单的 `device_id`；房号从登录账号读取 |
-| GET | `/resident/api/conversation?id=...` | 读取当前账号所有的会话 |
-| POST | `/{portal}/api/action` | `ticket_id`、`action`，可选 `note`、`completed_at`；操作身份从会话读取 |
+## 审计和访问
 
-写操作（登录除外）必须携带 `Content-Type: application/json` 及 `X-CSRF-Token`。工单操作示例：
-
-```json
-{
-  "ticket_id": "T-xxxxxxxxxxxx",
-  "action": "resolve",
-  "note": "已清洗滤网并完成制冷测试",
-  "completed_at": "2026-11-28T08:20:00+08:00"
-}
-```
-
-住户仅允许 `cancel`。管理员复核操作使用 `review_id`、`note` 和 `review_dispatch` 或 `review_close`；派单时指定 `device` 专业，可设置 `urgent`。维修工可填写原因执行 `hold`，通过 `resume` 恢复。维修工允许 `accept`、`start`、`note`、`resolve`、`return`；退单必选 return_reason（misclassified、outside_skill 或 other），note 可提供现场补充。首次退单复判使用住户原文和维修工反馈，第二次直接转人工。复核派单可传 assignee 指定合格维修工，派单完成后服务端拒绝退回。完工必须填写维修记录。完工时间不能早于开工时间，也不能晚于当前时间。数据库在事务内再次验证工单状态与当前负责人，防止并发操作和改派后使用旧页面提交。
-
-会话 Cookie 分别为 `slai_resident_session`（`Path=/resident`）和 `slai_staff_session`（`Path=/staff`）。它们采用 `HttpOnly`、`SameSite=Strict` 和 12 小时固定有效期，数据库仅保存随机会话 token 的 SHA-256 哈希。密码采用带随机盐的 PBKDF2-SHA256。错误凭证、入口不匹配、会话失效返回 401，越权和 CSRF 校验失败返回 403，登录失败限流返回 429，业务字段或状态不合法返回 400。
-
-## 验证方式
-
-```bash
-python3 -m maintenance_agent.evaluate
-python3 -m unittest discover -s tests -p 'test_*.py' -v
-```
-
-测试使用独立临时数据库。HTTP 集成测试启动随机空闲端口的回环服务，覆盖登录入口、Cookie、角色与数据隔离、CSRF、会话归属、退出、工单流程和静态文件访问范围，不调用真实模型接口。
+SQLite 保存每个工单的原文、时间、操作账号、图片及哈希、模型公开观察、版本化评估和报价、派单依据、状态变更及人工工作。文件归档通过 SQLite 待同步队列与原子文件替换完成。访问走权限检查。原图永远留在工单证据目录，只有单图授权并配置视觉服务时才发送外部。服务器存储 UTC，界面显示北京时间。

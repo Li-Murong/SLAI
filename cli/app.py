@@ -6,6 +6,8 @@ import sys
 from pathlib import Path
 
 from maintenance_agent.providers.model import Agent, ModelError
+from maintenance_agent.providers.vision import Vision
+from maintenance.services.evidence import decode_image
 from maintenance.config import DEFAULT_DB
 from maintenance_agent.config import PROVIDERS, load_provider
 from storage.sqlite.database import TRANSITIONS, Database
@@ -67,7 +69,10 @@ def chat(workflow: Workflow, trace: bool):
             else:
                 print("用法：/provider openai 或 /provider deepseek")
             continue
-        print(workflow.handle(message))
+        try:
+            print(workflow.handle(message))
+        except StorageError as exc:
+            print(f"暂时无法保存，请重试。{exc}")
         if trace and workflow.tools.trace:
             print(json.dumps(workflow.tools.trace, ensure_ascii=False, indent=2))
 
@@ -82,12 +87,34 @@ def main() -> int:
     actions.add_argument("--ticket", metavar="ID", help="查询工单")
     for action in TRANSITIONS:
         actions.add_argument(f"--{action}", metavar="ID", help=f"模拟维修员操作 {action}")
+    actions.add_argument("--diagnose", metavar="ID", help="按 JSON 诊断表提交实际报价")
+    actions.add_argument("--check-vision", type=Path, metavar="IMAGE", help="向已配置的视觉接口发送指定的测试图片")
+    parser.add_argument("--diagnosis-json", type=Path, help="诊断表 JSON 文件")
+    parser.add_argument("--note", default="", help="完工备注")
     parser.add_argument("--return-reason", choices=RETURN_REASONS, help="退单原因代码")
     parser.add_argument("--return-note", default="", help="维修工现场补充")
     args = parser.parse_args()
-    if args.reject and not args.return_reason:
-        parser.error("--reject 必须选择 --return-reason")
+    if args.reject and (not args.return_reason or not args.return_note.strip()):
+        parser.error("--reject 必须提供 --return-reason 及 --return-note")
 
+    if args.check_vision:
+        import base64
+
+        try:
+            vision = Vision.configured()
+            if not vision:
+                raise ValueError("未设置 SLAI_VISION_API_KEY")
+            with args.check_vision.open("rb") as stream:
+                image,mime = decode_image(base64.b64encode(stream.read(3*1024*1024+1)).decode())
+            observation = vision.analyze(image,mime)
+            print(f"视觉模型 {vision.model}：{observation['status']}，观察数 {len(observation['observations'])}")
+            return 0
+        except (ModelError,ValueError,OSError) as exc:
+            parser.exit(1,f"视觉接口检查失败：{exc}\n")
+    if args.diagnose and not args.diagnosis_json:
+        parser.error("--diagnose 需要 --diagnosis-json")
+    if args.resolve and not args.note.strip():
+        parser.error("--resolve 需要 --note")
     if args.check_api:
         return check_apis(list(PROVIDERS) if args.check_api == "all" else [args.check_api])
     try:
@@ -97,6 +124,13 @@ def main() -> int:
             if ticket is None:
                 raise ValueError("工单不存在")
             print(json.dumps(ticket, ensure_ascii=False, indent=2))
+            return 0
+        if args.diagnose:
+            data = json.loads(args.diagnosis_json.read_text(encoding="utf-8"))
+            if not isinstance(data,dict):
+                raise ValueError("诊断表须为 JSON 对象")
+            print(json.dumps(db.update_ticket(args.diagnose,"diagnose",actor_id="cli",note=data.get("note",""),
+                                              minutes=data.get("minutes"),options=data),ensure_ascii=False,indent=2))
             return 0
         for action in TRANSITIONS:
             ticket_id = getattr(args, action)
@@ -108,7 +142,7 @@ def main() -> int:
                     result = return_ticket(db, make_agent(args.provider), ticket, ticket["assignee"],
                                            "cli", args.return_reason, args.return_note)
                 else:
-                    result = db.update_ticket(ticket_id, action)
+                    result = db.update_ticket(ticket_id, action, note=args.note, actor_id="cli")
                 print(json.dumps(result, ensure_ascii=False, indent=2))
                 return 0
         if args.provider not in PROVIDERS:

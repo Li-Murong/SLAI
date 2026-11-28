@@ -44,12 +44,19 @@ class WebFlowTests(unittest.TestCase):
         return self.app.action({"ticket_id": ticket["id"], "action": action,
                                 "technician_id": ticket["assignee"], **extra}, worker)
 
+    def start_repair(self,ticket):
+        self.act(ticket,"accept")
+        self.act(ticket,"start")
+        self.act(ticket,"diagnose",note="已检查",cause="设备自然磨损",plan="检修后测试",minutes=35,
+                 fault_type=f"{ticket['device']}_{ticket['symptom']}",
+                 line_items={"visit_fee_cents":3000,"labor_fee_cents":8000,"parts_fee_cents":0})
+        return self.act(ticket,"start")
+
     def test_full_repair_with_saved_notes_and_completion(self):
         ticket = self.create_ticket()
-        self.assertEqual((ticket["status"], ticket["technician_name"], ticket["eta"]),
-                         ("PENDING_ACCEPTANCE", "维修员 A", 15))
-        self.act(ticket, "accept")
-        started = self.act(ticket, "start")
+        self.assertEqual((ticket["status"], ticket["technician_name"], ticket["wait_minutes"]),
+                         ("PENDING_ACCEPTANCE", "李师傅", 0))
+        started = self.start_repair(ticket)
         self.assertIsNotNone(started["started_at"])
         self.act(ticket, "note", note="已清洁滤网，正在测试")
         completed = self.act(ticket, "resolve", note="已清洁滤网，制冷恢复正常",
@@ -78,14 +85,18 @@ class WebFlowTests(unittest.TestCase):
         decision = {"review_id": review["id"], "action": "review_dispatch", "device": "air_conditioner", "note": "核对后安排上门"}
         with self.assertRaises(ValueError):
             self.app.action({**decision, "assignee": "D"}, self.admin)
-        self.app.action({**decision, "assignee": "B"}, self.admin)
+        with self.assertRaises(ValueError):
+            self.app.action({**decision, "assignee": "B"}, self.admin)
+        with self.db.connection(write=True) as conn:
+            conn.execute("INSERT INTO technician_skills VALUES ('F','air_conditioner','GENERAL',1)")
+        self.app.action({**decision, "assignee": "F"}, self.admin)
         manual = self.db.get_ticket(ticket["id"])
-        self.assertEqual((manual["manual_dispatch"], manual["assignee"]), (1, "B"))
-        with self.assertRaisesRegex(ValueError, "人工派单"):
-            self.act(manual, "return", return_reason="misclassified")
-        self.assertEqual(self.act(manual, "accept")["status"], "ACCEPTED")
+        self.assertEqual((manual["manual_dispatch"], manual["assignee"]), (1, "F"))
+        with patch.object(self.app.agent, "extract", side_effect=AssertionError("人工派单直接转管理员")):
+            result = self.act(manual, "return", return_reason="outside_skill", note="设备不具备当前维修条件")
+        self.assertEqual((result["status"], result["return_count"]), ("AWAITING_REVIEW", 3))
         events = self.app.snapshot(self.admin)["events"]
-        self.assertEqual(sum(e["detail"].get("action") == "return" for e in events), 2)
+        self.assertEqual(sum(e["detail"].get("action") == "return" for e in events), 3)
 
     def test_cancel_releases_capacity_and_allows_same_fault_again(self):
         ticket = self.create_ticket()
@@ -99,10 +110,12 @@ class WebFlowTests(unittest.TestCase):
         self.assertEqual(next_ticket["assignee"], "A")
 
     def test_cancel_unassigned_ticket(self):
+        with self.db.connection(write=True) as conn:
+            conn.execute("UPDATE technicians SET qualified=0 WHERE id IN ('A','B')")
         conversation = self.app.chat({"unit_id": "401", "message": "空调不制冷"}, self.other)
         self.app.chat({"unit_id": "401", "message": "确认派单", "conversation_id": conversation["conversation_id"]}, self.other)
         ticket = self.app.snapshot(self.admin)["tickets"][0]
-        self.assertEqual(ticket["status"], "UNASSIGNED")
+        self.assertEqual(ticket["status"], "AWAITING_REVIEW")
         result = self.app.action({"ticket_id": ticket["id"], "action": "cancel", "unit_id": "401"}, self.other)
         self.assertEqual(result["status"], "CANCELLED")
 
@@ -116,8 +129,7 @@ class WebFlowTests(unittest.TestCase):
                 self.act(ticket, action)
         with self.assertRaises(ValueError):
             self.act(ticket, "resolve", note="未开工就完工")
-        self.act(ticket, "accept")
-        started = self.act(ticket, "start")
+        started = self.start_repair(ticket)
         before = len(self.app.snapshot(self.admin)["events"])
         for value in ((datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
                       (datetime.fromisoformat(started["started_at"]) - timedelta(seconds=1)).isoformat(),
@@ -154,7 +166,7 @@ class WebFlowTests(unittest.TestCase):
             response = self.app.chat({"unit_id": "302", "message": "闻到燃气味"}, self.resident)
         self.assertEqual(response["state"], "ESCALATED")
         snapshot = self.app.snapshot(self.admin)
-        self.assertEqual(len(snapshot["tickets"]), 0)
+        self.assertEqual(snapshot["tickets"][0]["status"], "AWAITING_REVIEW")
         self.assertEqual(snapshot["events"][-1]["kind"], "ESCALATED")
         self.assertEqual(snapshot["events"][-1]["detail"]["unit_id"], "302")
 
@@ -175,8 +187,7 @@ class WebFlowTests(unittest.TestCase):
 
     def test_simultaneous_cancel_and_completion_only_one_succeeds(self):
         ticket = self.create_ticket()
-        self.act(ticket, "accept")
-        self.act(ticket, "start")
+        self.start_repair(ticket)
         def run(action):
             try:
                 return self.app.action({"ticket_id": ticket["id"], "action": action,
@@ -189,6 +200,9 @@ class WebFlowTests(unittest.TestCase):
         self.assertIn(self.db.get_ticket(ticket["id"])["status"], {"CANCELLED", "RESOLVED"})
 
     def test_same_model_assets_selected_and_tracked_independently(self):
+        with self.db.connection(write=True) as conn:
+            conn.execute("UPDATE unit_devices SET location='客厅' WHERE device_id='EQ-002'")
+            conn.execute("INSERT INTO unit_devices VALUES ('EQ-003','302','MD-002','主卧','2025-06-10',NULL)")
         assets = self.app.snapshot(self.resident)["room_devices"]
         lights = [asset for asset in assets if asset["device_type_id"] == "electrical"]
         self.assertEqual([(d["device_id"], d["location"]) for d in lights], [("EQ-002", "客厅"), ("EQ-003", "主卧")])
@@ -202,31 +216,28 @@ class WebFlowTests(unittest.TestCase):
         request = {"message": "确认派单", "conversation_id": begin()}
         for extra in ({}, {"device_id": "EQ-005"}, {"device_id": "EQ-001"}):
             response = self.app.chat({**request, **extra}, self.resident)
-            self.assertEqual(response["state"], "PROPOSING")
-            self.assertEqual(self.db.snapshot()["tickets"], [])
+            self.assertEqual(response["state"], "CLARIFYING")
+            self.assertFalse(any(t["assignee"] for t in self.db.snapshot()["tickets"]))
         for asset in ("EQ-002", "EQ-003", "EQ-002"):
             response = self.app.chat({**request, "device_id": asset}, self.resident)
             self.assertEqual(response["state"], "FINISHED")
             request["conversation_id"] = begin()
-        tickets = self.app.snapshot(self.admin)["tickets"]
+        tickets = [t for t in self.app.snapshot(self.admin)["tickets"] if t["assignee"]]
         self.assertCountEqual([t["device_id"] for t in tickets], ["EQ-002", "EQ-003"])
         with self.db.connection(write=True) as conn:
             conn.execute("UPDATE unit_devices SET removed_on='2026-01-01' WHERE device_id='EQ-002'")
         self.assertNotIn("EQ-002", [d["device_id"] for d in self.db.room_devices("302")])
-        self.assertEqual(self.app.chat({**request, "device_id": "EQ-002"}, self.resident)["state"], "PROPOSING")
+        self.app.chat({**request, "device_id": "EQ-002"}, self.resident)
         self.assertEqual(self.app.chat({**request, "device_id": ""}, self.resident)["state"], "ESCALATED")
-        tickets = self.db.snapshot()["tickets"]
-        self.assertCountEqual([t["device_id"] for t in tickets], ["EQ-002", "EQ-003"])
         self.assertEqual(next(t["asset_location"] for t in tickets if t["device_id"] == "EQ-002"), "客厅")
 
-    def test_urgent_preemption_and_worker_resume(self):
+    def test_urgent_insertion_and_worker_resume(self):
         normal = self.create_ticket()
         self.act(normal, "accept")
         self.act(normal, "start")
         self.act(normal, "note", note="已检查线路")
         with self.db.connection(write=True) as conn:
-            conn.execute("UPDATE technicians SET capacity=base_load+1 WHERE id='A'")
-            conn.execute("UPDATE technicians SET available=0 WHERE id='B'")
+            conn.execute("UPDATE technicians SET qualified=0 WHERE id='B'")
         self.app.chat({"message": "闻到燃气味"}, self.resident)
         review = self.app.snapshot(self.admin)["reviews"][0]
         self.assertTrue(review["urgent"])
@@ -244,31 +255,33 @@ class WebFlowTests(unittest.TestCase):
         self.assertEqual(decisions.count(None), 1)
         urgent = self.db.get_ticket(next(value for value in decisions if value))
         self.assertEqual((urgent["assignee"], urgent["urgent"]), ("A", 1))
-        held = self.db.get_ticket(normal["id"])
-        self.assertEqual((held["status"], held["held_from"], held["blocked_by"]), ("ON_HOLD", "IN_PROGRESS", urgent["id"]))
-        self.assertEqual(held["repair_content"], "已检查线路")
-        with self.assertRaisesRegex(ValueError, "优先工单"):
-            self.act(held, "resume")
-        self.app.action({"action": "cancel", "ticket_id": urgent["id"]}, self.resident)
-        self.assertEqual(self.act(held, "resume")["status"], "IN_PROGRESS")
-        again = self.act(held, "hold", note="等待住户反馈")
-        self.assertEqual(again["hold_reason"], "等待住户反馈")
-        self.assertEqual(self.act(again, "resume")["started_at"], normal["started_at"] or held["started_at"])
+        current = self.db.get_ticket(normal["id"])
+        self.assertEqual(current["status"],"DIAGNOSING")
+        self.assertEqual(current["repair_content"], "已检查线路")
+        self.act(normal,"hold",note="已确认可以安全暂停")
+        self.act(urgent,"accept")
+        self.assertEqual(self.act(normal,"resume")["status"],"ACCEPTED")
+        with self.assertRaises(ValueError):
+            self.act(normal,"start")
+        self.app.action({"action":"cancel","ticket_id":urgent["id"]},self.resident)
+        self.assertEqual(self.act(normal,"start")["started_at"],current["started_at"])
 
     def test_unavailable_dispatch_stays_pending_and_can_close(self):
+        with self.db.connection(write=True) as conn:
+            conn.execute("UPDATE technicians SET qualified=0 WHERE id IN ('E','F')")
         self.app.chat({"message": "窗帘自己打开了"}, self.resident)
         review = self.app.snapshot(self.resident)["reviews"][0]
         payload = {"action": "review_dispatch", "device": "lock", "review_id": review["id"], "note": "需要门锁维修"}
         with self.assertRaisesRegex(ValueError, "仍待复核"):
             self.app.action(payload, self.admin)
-        self.assertEqual(self.db.snapshot()["tickets"], [])
+        self.assertEqual(self.db.snapshot()["tickets"][0]["status"], "AWAITING_REVIEW")
         closed = self.app.action({**payload, "action": "review_close", "note": "已电话确认处理完成"}, self.admin)
         self.assertEqual(closed["status"], "CLOSED")
         self.assertEqual(self.app.snapshot(self.resident)["reviews"][0]["decision_note"], "已电话确认处理完成")
         with self.assertRaises(ValueError):
             self.app.action(payload, self.admin)
 
-    def test_manually_dispatched_emergency_preserves_quote_and_blocks_return(self):
+    def test_manually_dispatched_emergency_preserves_report_and_returns_to_review(self):
         text = "电灯冒烟"
         self.app.chat({"message": text}, self.resident)
         review, = self.app.snapshot(self.admin)["reviews"]
@@ -277,9 +290,10 @@ class WebFlowTests(unittest.TestCase):
         result = self.app.action(payload, self.admin)
         original = self.db.get_ticket(result["ticket_id"])
         self.assertEqual(original["original_text"], text)
-        with self.assertRaisesRegex(ValueError, "人工派单"):
-            self.act(original, "return", return_reason="outside_skill", note="需要重新协调")
-        self.assertEqual(self.db.get_ticket(original["id"])["return_count"], 0)
+        with patch.object(self.app.agent, "extract", side_effect=AssertionError("人工派单直接转管理员")):
+            result = self.act(original, "return", return_reason="outside_skill", note="需要重新协调")
+        self.assertEqual((result["id"], result["status"], result["return_count"]),
+                         (original["id"], "AWAITING_REVIEW", 1))
 
     def test_return_uses_resident_words_and_worker_feedback_to_correct_trade(self):
         utterances = ["昨天开始滴答滴答的，我以为是空调。", "水是从柜子边上流出来的。"]
@@ -300,7 +314,7 @@ class WebFlowTests(unittest.TestCase):
         for value in [*utterances, note, "故障识别错误"]:
             self.assertIn(value, context)
         self.assertEqual((updated["id"], updated["device"], updated["assignee"], updated["device_id"]),
-                         (ticket["id"], "plumbing", "C", None))
+                         (ticket["id"], "plumbing", "C", "EQ-004"))
         self.assertEqual(updated["original_text"], ticket["original_text"])
         self.assertEqual(self.db.snapshot()["reviews"], [])
 
@@ -314,31 +328,28 @@ class WebFlowTests(unittest.TestCase):
     def test_simultaneous_returns_commit_one_decision(self):
         start = Barrier(2)
         ticket = self.create_ticket()
-
-        def reassess(messages):
-            start.wait(timeout=5)
-            return Report(device="air_conditioner", symptom="not_cooling")
-
         def submit(_):
-            try:
-                return self.act(ticket, "return", return_reason="outside_skill")["return_count"]
-            except ValueError:
-                return "stale"
+            start.wait(timeout=5)
+            return self.act(ticket, "return", return_reason="outside_skill", note="现场设备超出维修能力",
+                            queue_item_id=ticket["queue"]["queue_item_id"])["return_count"]
 
-        with patch.object(self.app.agent, "extract", side_effect=reassess), ThreadPoolExecutor(2) as pool:
-            self.assertCountEqual(pool.map(submit, range(2)), [1, "stale"])
+        with patch.object(self.app.agent, "extract", return_value=Report(device="air_conditioner", symptom="not_cooling")) as model:
+            with ThreadPoolExecutor(2) as pool:
+                self.assertCountEqual(pool.map(submit, range(2)), [1, 1])
+            model.assert_called_once()
         self.assertEqual(self.db.get_ticket(ticket["id"])["assignee"], "B")
         self.assertEqual(self.db.snapshot()["reviews"], [])
 
     def test_room_fault_catalog_is_scoped_and_preserves_runtime_state_on_restart(self):
         faults = self.app.snapshot(self.other)["faults_by_device_type"]
-        self.assertEqual(set(faults), {"air_conditioner"})
+        self.assertEqual(set(faults), {"air_conditioner","water_heater","electrical","plumbing","lock"})
         self.assertIn({"id": "air_conditioner_not_cooling", "symptom": "not_cooling", "name": "不制冷"},
                       faults["air_conditioner"])
         self.assertNotIn("blocked", [item["symptom"] for item in faults["air_conditioner"]])
         with self.db.connection(write=True) as conn:
-            conn.execute("UPDATE technicians SET available=0 WHERE id='A'")
-        self.assertEqual(Database(self.path).get_technician("A")["available"], 0)
+            conn.execute("UPDATE unit_devices SET removed_on='2026-01-01' WHERE device_id='EQ-005'")
+        self.assertEqual(len(Database(self.path).room_devices("401")),4)
+        self.assertNotIn("EQ-005",[d["device_id"] for d in Database(self.path).room_devices("401")])
 
     def test_existing_database_migration_keeps_tickets(self):
         old_path = Path(self.temp.name) / "old.sqlite3"

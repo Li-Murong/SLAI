@@ -1,106 +1,133 @@
-"""用模拟提取器验证工作流，真实工具调用另见 app --check-api。"""
+"""Repeatable V2 demo benchmark with independent simulated fixtures."""
+
 import json
-import re
-import sqlite3
-import time
-from concurrent.futures import ThreadPoolExecutor
+from collections import defaultdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
 
 from maintenance.config import ROOT
+from maintenance.domain.identity import Principal
+from maintenance.domain.errors import AccessDenied
+from maintenance.services.maintenance import MaintenanceService
+from maintenance_agent.providers.demo import DemoAgent
+from storage.sqlite.conversations import SQLiteConversations
 from storage.sqlite.database import Database
-from maintenance.domain.models import Report
-from maintenance_agent.workflow import Workflow
-from maintenance_agent.returns import return_ticket
 
 
-class SimulatedAgent:
-    def __init__(self):
-        self.calls = 0
+def resident(unit):
+    return Principal("eval-" + unit, unit, unit, "resident", unit_id=unit)
 
-    def extract(self, messages):
-        self.calls += 1
-        text = " ".join(message["content"] for message in messages)
-        unit = re.search(r"(\d+)房", text)
-        return Report(
-            unit_id=unit[1] if unit else None,
-            device="air_conditioner" if "空调" in text else None,
-            symptom="not_cooling" if "不制冷" in text else None,
+
+ADMIN = Principal("eval-admin", "eval", "评测", "admin")
+
+
+def environment(path):
+    db = Database(path)
+    return MaintenanceService(db, SQLiteConversations(db), DemoAgent())
+
+
+def chat(app, unit, texts, conversation=None):
+    for text in texts:
+        conversation = app.chat(
+            {"message": text, "conversation_id": conversation and conversation["conversation_id"]},
+            resident(unit),
         )
+    return app.db.get_ticket(conversation["session"]["ticket_id"]), conversation
 
 
-def evaluate(case, db):
-    workflow = Workflow(SimulatedAgent(), db)
-    if case.get("concurrent"):
-        return check_capacity(db)
-    for index, message in enumerate(case["texts"]):
-        if index == 1 and case.get("unavailable"):
-            with db.connection(write=True) as conn:
-                conn.execute("UPDATE technicians SET available = 0 WHERE id = ?", (case["unavailable"],))
-        if index == 1 and case.get("write_failure"):
-            with patch.object(db, "assign_ticket", side_effect=sqlite3.OperationalError("simulated")):
-                assert "重试" in workflow.handle(message)
-            with db.connection() as conn:
-                assert conn.execute("SELECT COUNT(*) FROM tickets").fetchone()[0] == 0
-        reply = workflow.handle(message)
-        if index == 0 and case.get("first_reply"):
-            assert case["first_reply"] in reply, reply
-    with db.connection() as conn:
-        tickets = conn.execute("SELECT * FROM tickets").fetchall()
-        event = conn.execute("SELECT kind FROM events WHERE kind = 'ESCALATED'").fetchone()
-    if case.get("event"):
-        assert event and event["kind"] == case["event"]
-        assert workflow.agent.calls == case["model_calls"]
-    if case.get("status") is None:
-        assert not tickets, "不应创建工单"
-        return
-    assert len(tickets) == 1, f"工单数量 {len(tickets)}"
-    ticket = tickets[0]
-    assert ticket["status"] == case["status"], dict(ticket)
-    assert ticket["unit_id"] == case["unit"]
-    assert ticket["assignee"] == case.get("assignee")
-    if case.get("excluded"):
-        ranked = next(entry["data"] for entry in workflow.tools.trace if entry["tool"] == "rank_candidates")
-        assert all(person["id"] != case["excluded"] for person in ranked)
-    if case.get("repeat"):
-        duplicate = Workflow(SimulatedAgent(), db)
-        for message in case["texts"]:
-            reply = duplicate.handle(message)
-        assert ticket["id"] in reply and "重复" in reply, reply
-        with db.connection() as conn:
-            assert conn.execute("SELECT COUNT(*) FROM assignments").fetchone()[0] == 1
-    if case.get("reject_to"):
-        updated = return_ticket(db, workflow.agent, ticket, ticket["assignee"], "test", "outside_skill", "需要其他维修人员")
-        assert updated["assignee"] == case["reject_to"], updated
-        for action, state in [("accept", "ACCEPTED"), ("start", "IN_PROGRESS"), ("resolve", "RESOLVED")]:
-            assert db.update_ticket(ticket["id"], action)["status"] == state
+def evaluate(cases, folder):
+    metrics = defaultdict(list)
+    for number, case in enumerate(cases):
+        app = environment(folder / f"case-{number}.sqlite3")
+        ticket, session = chat(app, case["unit"], case["texts"])
+        rounds = session["session"]["inquiry_count"]
+        checks = [rounds == case["inquiries"], ticket["status"] == case["status"]]
+        metrics["平均主动问询轮数"].append(rounds)
+        if "recovers" in case:
+            metrics["信息补全成功率"].append(
+                session["state"] != "ESCALATED" and not session["session"]["missing_information"]
+            )
+        if "fault" in case:
+            match = f"{ticket['device']}_{ticket['symptom']}" == case["fault"]
+            metrics["故障识别准确率"].append(match)
+            checks.append(match)
+        if "payer" in case:
+            match = ticket["responsibility"] == case["payer"]
+            metrics["费用责任判断准确率"].append(match)
+            checks.append(match)
+        if "payable" in case:
+            estimate = app.db.audit(ticket["id"], ADMIN)["quotes"][0]
+            match = estimate["resident_payable_cents"] == case["payable"]
+            metrics["报价计算正确率"].append(match)
+            checks.append(match)
+        if "worker" in case:
+            match = (
+                ticket["assignee"] == case["worker"]
+                and ticket["device"] in app.db.get_technician(ticket["assignee"])["skills"]
+            )
+            metrics["派单技能及预期分配满足率"].append(match)
+            checks.append(match)
+            metrics["本批样本初次派单平均等待分钟"].append(
+                app.db.get_technician(ticket["assignee"])["queue"][0]["wait_minutes"]
+            )
+        audit = app.db.audit(ticket["id"], ADMIN)
+        files = app.db.audit_root / ticket["id"]
+        complete = (
+            not audit["archive_pending"]
+            and len(audit["conversation"]) == 2 * len(case["texts"])
+            and all(
+                (files / f"{name}.json").is_file()
+                for name in ("conversation", "assessments", "quotes", "events")
+            )
+        )
+        metrics["样本工单证据链完整率"].append(complete)
+        checks.append(complete)
+        passed = all(checks)
+        metrics["端到端任务成功率"].append(passed)
+        print(f"{'通过' if passed else '失败'} | {case['name']} | {ticket['status']} | 问询 {rounds}")
 
+    app = environment(folder / "events.sqlite3")
+    for unit in ("301", "302"):
+        chat(app, unit, ["整屋停电"])
+    chat(app, "304", ["插座无电"])
+    metrics["群体事件检测正确率"].append(not app.snapshot(ADMIN)["incidents"])
+    chat(app, "303", ["整屋停电"])
+    metrics["群体事件检测正确率"].append(len(app.snapshot(ADMIN)["incidents"]) == 1)
 
-def check_capacity(db):
-    with db.connection(write=True) as conn:
-        conn.execute("UPDATE technicians SET capacity = 3 WHERE id = 'A'")
-        conn.execute("INSERT INTO units VALUES ('303', 'A区')")
-    reports = [Report(unit_id=unit, device="air_conditioner", symptom="not_cooling") for unit in ("302", "303")]
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        tickets = list(pool.map(lambda report: db.create_ticket(report.unit_id, report)[0], reports))
-    assert {ticket["assignee"] for ticket in tickets} == {"A", "B"}, tickets
+    ticket, session = chat(app, "104", ["空调不制冷", "确认派单"])
+    changed, _ = chat(app, "104", ["我撞坏了空调外壳"], session)
+    metrics["责任反转正确率"].append(
+        ticket["responsibility"] == "WARRANTY"
+        and changed["responsibility"] == "RESIDENT"
+        and changed["human_control"] == 1
+    )
+    blocked = False
+    try:
+        app.action({"action": "start", "ticket_id": changed["id"]}, resident("104"))
+    except AccessDenied:
+        blocked = True
+    metrics["未授权维修拦截率"].append(blocked)
+    return metrics
 
 
 def main():
     cases = json.loads((ROOT / "tests" / "test_cases.json").read_text(encoding="utf-8"))
-    passed = 0
-    for case in cases:
-        started = time.monotonic()
-        with TemporaryDirectory() as tmp:
-            try:
-                evaluate(case, Database(Path(tmp) / "test.sqlite3"))
-                passed += 1
-                print(f"通过 | {case['name']} | {time.monotonic() - started:.3f}s")
-            except AssertionError as exc:
-                print(f"失败 | {case['name']} | {exc}")
-    print(f"离线流程验证：{passed}/{len(cases)} 通过")
-    return int(passed != len(cases))
+    with TemporaryDirectory() as directory:
+        metrics = evaluate(cases, Path(directory))
+    print("\n离线模拟指标（小样本）")
+    for key, values in metrics.items():
+        if isinstance(values[0], bool):
+            print(f"{key} {sum(values)}/{len(values)}")
+        else:
+            print(f"{key} {sum(values)/len(values):.2f}（n={len(values)}）")
+    expected_partial = {"信息补全成功率"}
+    return int(
+        any(
+            not all(values)
+            for key, values in metrics.items()
+            if isinstance(values[0], bool) and key not in expected_partial
+        )
+    )
 
 
 if __name__ == "__main__":

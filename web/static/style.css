@@ -24,3 +24,16 @@
 #review-urgent { width: auto; }
 
 .report-quote { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.v2-section { margin: 14px 0; padding: 12px; }
+.v2-section p, .v2-upload small { margin: 6px 0; }
+.v2-section summary { cursor: pointer; font-weight: 600; }
+.v2-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.v2-upload { display: grid; gap: 6px; padding: 12px; font-size: .88rem; }
+.v2-upload label { display: block; }
+.quote-card { border: 1px solid #ddd; border-radius: 8px; }
+.photo-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; }
+.photo-grid figure { margin: 8px 0; min-width: 0; }
+.photo-grid img, .chat-photo { width: 100%; max-width: 240px; max-height: 160px; object-fit: contain; border-radius: 8px; }
+.photo-grid small { display: block; }
+.queue-panel .review-item { overflow: auto; }

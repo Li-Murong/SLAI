@@ -2,4 +2,5 @@ fault_type_id,symptom,display_name
 air_conditioner_not_cooling,not_cooling,不制冷
 air_conditioner_leak,leak,漏水
 air_conditioner_no_power,no_power,无电
+air_conditioner_damage,damage,外壳或外力损坏
 air_conditioner_other,other,其他

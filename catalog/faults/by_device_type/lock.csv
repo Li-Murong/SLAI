@@ -1,4 +1,7 @@
 fault_type_id,symptom,display_name
 lock_jammed,jammed,卡住
 lock_no_power,no_power,无电
+lock_low_battery,low_battery,电量不足
+lock_recognition,recognition,识别失败
+lock_damage,damage,外壳或外力损坏
 lock_other,other,其他

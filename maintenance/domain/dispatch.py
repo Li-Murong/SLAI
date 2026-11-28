@@ -1,15 +1,13 @@
-from maintenance.domain.rule_config import read_rule
-
-DISPATCH = read_rule("dispatch")
-if min(DISPATCH["response_scale_minutes"], DISPATCH["workload_scale"]) <= 0:
-    raise ValueError("派单评分的时间与负载基准必须大于零")
+from maintenance.domain.technician import DISPATCH
 
 
-def rank_candidates(candidates: list[dict]) -> list[dict]:
-    ranked = []
-    for person in candidates:
-        response_score = 1 - min(person["eta"] / DISPATCH["response_scale_minutes"], 1)
-        workload_score = 1 - min(person["workload"] / DISPATCH["workload_scale"], 1)
-        score = round(DISPATCH["response_weight"] * response_score + DISPATCH["workload_weight"] * workload_score, 6)
-        ranked.append({**person, "score": score})
-    return sorted(ranked, key=lambda p: (-p["score"], p["eta"], p["workload"], p["id"]))
+def rank_candidates(technicians, device, now, excluded, *, priority=0, warranty=False):
+    candidates = []
+    for person in technicians:
+        if person.technician_id in excluded or not person.can_handle(device, warranty):
+            continue
+        if DISPATCH["enforce_backlog_capacity"] and len(person.pending_queue) >= person.capacity:
+            continue
+        wait = person.remaining_workload(now, priority)
+        candidates.append({"id": person.technician_id, "name": person.name, "wait_seconds": wait})
+    return sorted(candidates, key=lambda person: (person["wait_seconds"], person["id"]))

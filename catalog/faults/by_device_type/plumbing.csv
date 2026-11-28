@@ -1,4 +1,6 @@
 fault_type_id,symptom,display_name
 plumbing_leak,leak,漏水
 plumbing_blocked,blocked,堵塞
+plumbing_tap_damage,tap_damage,水龙头损坏
+plumbing_no_water,no_water,整屋停水
 plumbing_other,other,其他
