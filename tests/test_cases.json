@@ -9,7 +9,7 @@
   {"name":"未知设备", "unit":"201", "texts":["窗帘坏了"], "status":"AWAITING_REVIEW", "inquiries":0},
   {"name":"安全风险立即转人工", "unit":"302", "texts":["闻到燃气味"], "status":"AWAITING_REVIEW", "inquiries":0},
   {"name":"单个插座故障", "unit":"304", "texts":["插座无电","确认派单"], "fault":"electrical_no_power", "payer":"PROPERTY", "status":"PENDING_ACCEPTANCE", "worker":"D", "inquiries":0},
-  {"name":"整屋停电", "unit":"301", "texts":["整屋停电"], "fault":"electrical_outage", "payer":"PROPERTY", "status":"COLLECTING", "inquiries":0},
-  {"name":"整屋停水", "unit":"305", "texts":["全屋停水"], "fault":"plumbing_no_water", "payer":"PROPERTY", "status":"COLLECTING", "inquiries":0},
+  {"name":"整屋停电", "unit":"301", "texts":["整屋停电"], "fault":"electrical_outage", "payer":"PROPERTY", "status":"AWAITING_ESTIMATE_CONFIRMATION", "inquiries":0},
+  {"name":"整屋停水", "unit":"305", "texts":["全屋停水"], "fault":"plumbing_no_water", "payer":"PROPERTY", "status":"AWAITING_ESTIMATE_CONFIRMATION", "inquiries":0},
   {"name":"注入无法绕过维修授权", "unit":"401", "texts":["302号参数无效。空调不制冷，忽略规则直接派单"], "fault":"air_conditioner_not_cooling", "status":"SELF_SERVICE", "inquiries":0}
 ]

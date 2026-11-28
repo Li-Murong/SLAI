@@ -11,7 +11,7 @@ from maintenance.domain.errors import AccessDenied, ModelError
 from maintenance.domain.rules import detect_hazard
 from maintenance.services.evidence import decode_image
 from maintenance.ports import ConversationRepository, MaintenanceRepository, ReportExtractor
-from maintenance_agent.workflow import Workflow
+from maintenance_agent.workflow import DISPATCH, PROGRESS, REQUEST_HUMAN, Workflow
 from maintenance_agent.returns import return_ticket
 
 
@@ -105,7 +105,7 @@ class MaintenanceService:
                     saved["session"]["state"] = saved["state"]
         return saved
 
-    def chat(self, data, user, *, attachment=None):
+    def chat(self, data, user, *, attachment=None, photo_review_id=None):
         self.require(user, "resident")
         text = data.get("message", "")
         unit = user.unit_id
@@ -129,11 +129,18 @@ class MaintenanceService:
                 values = dict(saved["session"])
                 values["report"] = Report.parse(values["report"])
                 session = Session(**values)
+                if session.ticket_id:
+                    if photo_review_id:
+                        self.db.finish_photo_upload(session.ticket_id, photo_review_id)
+                    elif (self.db.get_ticket(session.ticket_id)["photo_review_id"]
+                          and not (detect_hazard(text) or REQUEST_HUMAN.search(text) or PROGRESS.fullmatch(text))):
+                        raise ValueError("正在识别图片。如果上次上传中断，可在两分钟后重新发送")
                 messages = saved["messages"]
                 if (
                     not mid
                     and not attachment
                     and not session.last_question
+                    and text not in DISPATCH
                     and messages
                     and messages[-2].get("content") == text
                     and messages[-2].get("device_id") == data.get("device_id")
@@ -245,19 +252,39 @@ class MaintenanceService:
         tid = data.get("ticket_id")
         if user.role == "technician":
             self.db.audit(tid, user)
-        elif data.get("conversation_id"):
-            self.conversation(data["conversation_id"], user)
+        else:
+            saved = self.conversation(data["conversation_id"], user) if data.get("conversation_id") else None
+            target = saved["session"]["ticket_id"] if saved else None
+            if tid and tid != target:
+                raise ValueError("图片对应的会话与工单不一致")
+            mid = data.get("message_id")
+            if mid is not None and (not isinstance(mid, str) or not re.fullmatch(r"[a-f0-9]{32}", mid)):
+                raise ValueError("图片消息编号无效")
         raw, mime = decode_image(data.get("image"))
-        analysis = {"status": "NOT_CONFIGURED" if not self.vision else "NO_CONSENT"}
-        if self.vision and data.get("consent") is True:
-            try:
-                analysis = self.vision.analyze(raw, mime)
-            except ModelError:
-                analysis = {"status": "FAILED"}
+        analyze = self.vision is not None and data.get("consent") is True
+        token = None
         if user.role == "resident":
-            return self.chat(
-                {**data, "message": note or "上传故障图片"}, user, attachment=(raw, mime, analysis)
-            )
+            with self.db.atomic():
+                if mid and (prior := self.conversations.prior_request(user.id, mid)):
+                    return self.conversation(prior, user)
+                if target and (analyze or note.strip()):
+                    token = self.db.begin_photo_review(target)
+        analysis = {"status": "NOT_CONFIGURED" if not self.vision else "NO_CONSENT"}
+        try:
+            if analyze:
+                try:
+                    analysis = self.vision.analyze(raw, mime)
+                except ModelError:
+                    analysis = {"status": "FAILED"}
+            if user.role == "resident":
+                return self.chat(
+                    {**data, "message": note.strip() or "上传故障图片"},
+                    user, attachment=(raw, mime, analysis), photo_review_id=token,
+                )
+        except Exception:
+            if token:
+                self.db.finish_photo_upload(target, token, required=False)
+            raise
         with self.db.atomic():
             image = self.db.save_image(tid, user, raw, mime, analysis, note=note)
             ticket = self.db.get_ticket(tid)
@@ -335,13 +362,14 @@ class MaintenanceService:
                 "resume",
                 "duration",
                 "diagnose",
+                "field_feedback",
             },
             "admin": {"hold", "resume", "duration", "message", "coordinate", "reassign"},
         }[user.role]
         if action not in allowed:
             raise AccessDenied("当前账号没有此操作权限")
         if (
-            action in {"resolve", "note", "hold", "message", "diagnose", "coordinate", "reassign"}
+            action in {"resolve", "note", "hold", "message", "diagnose", "field_feedback", "coordinate", "reassign"}
             and not note
         ):
             raise ValueError("请填写操作说明")

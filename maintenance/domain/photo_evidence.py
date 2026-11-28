@@ -22,6 +22,7 @@ def photo_context(photo):
         "description": description,
         "image_quality": analysis.get("image_quality"),
         "device_type": analysis.get("device_type") if usable else None,
+        "visible_damage": bool(usable and analysis.get("visible_damage")),
         "visible_symptom": analysis.get("visible_symptom") if usable else None,
         "observations": analysis.get("observations", []) if usable else [],
         "limitations": analysis.get("limitations"),

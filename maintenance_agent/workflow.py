@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from maintenance.domain.errors import AssetSelectionRequired, ModelError, StorageError
 from maintenance.domain.photo_evidence import photo_context
+from maintenance.domain.responsibility import admitted_damage, CORRECTION
 from maintenance.domain.rules import DEFAULT_CHECK, DEVICE_PATTERNS, NEGATION, detect_hazard, troubleshooting
 from maintenance.domain.models import DEVICES, FAULT_TYPES, SYMPTOMS, Report, Session
 from maintenance.domain.constants import STATUSES
@@ -17,6 +18,10 @@ CHECK_ATTEMPT = re.compile(
     r"试过|检查过|查过|确认过|排查过|(?:已|已经).{0,12}(?:确认|检查|试过|调到|设为|切到|停止使用)|仍未恢复"
 )
 QUOTE_QUESTION = re.compile(r"多少钱|多少费用|费用多少|怎么收费|要收费吗|预估价|大概.{0,4}价格")
+QUOTE_OBJECTION = re.compile(
+    r"(?:不同意|不接受|不认可|反对).{0,8}(?:报价|费用|责任|收费)|"
+    r"(?:报价|费用|责任|收费).{0,8}(?:有异议|不认可|不合理)|(?:凭什么|为什么)(?:要)?(?:我|住户)(?:出钱|承担|付费)"
+)
 RESOLVE = {"/resolved", "已恢复", "确认已恢复"}
 COMMANDS = DISPATCH | QUOTE | CHECK_FAILED | RESOLVE
 PROGRESS = re.compile(
@@ -52,6 +57,14 @@ RESULT_STATES = {
     "AWAITING_ACTUAL_CONFIRMATION",
 }
 QUESTIONS = {
+    "damage_history": (
+        "照片中有可见破损。你知道这个部位是怎么损坏的吗？",
+        "第一次注意到破损是什么时候？当时发生了什么？",
+        "发现破损前，你是否见过这个部位完好？",
+        "有交房照片或以前的报修记录可以核对破损出现的时间吗？",
+        "还有谁见过损坏经过，或留下过相关记录吗？",
+    ),
+    "photo_detail": ("照片暂时无法辨认。你想补充的是哪个部位、什么现象？",),
     "unit_id": ("请补充房号。", "请告诉我报修发生在哪一户。"),
     "device": (
         "是哪台设备或哪处设施出了问题？例如空调、热水器、水龙头、插座或门锁。",
@@ -131,7 +144,7 @@ class Workflow:
                 session.messages.append({"role": "user", "content": previous.detail})
             self.session = session
             ticket = self._receive()
-        if PROGRESS.fullmatch(text) and not rule:
+        if PROGRESS.fullmatch(text) and not self.current_photo and not rule:
             if ticket and auditable:
                 self._message(ticket, original, message_id)
             return f"工单 {ticket['id']} · {STATUSES[ticket['status']]}。" if ticket else "当前会话尚无工单。"
@@ -145,8 +158,9 @@ class Workflow:
             and (rule or REPORT_SIGNAL.search(text) or REQUEST_HUMAN.search(text))
         ):
             ticket = self._receive()
+        resident_message = None
         if ticket and auditable and not attachment_only:
-            self._message(ticket, original, message_id)
+            resident_message = self._message(ticket, original, message_id)
         if not attachment_only and text not in COMMANDS:
             session.messages.append({"role": "user", "content": original})
         if rule:
@@ -158,6 +172,38 @@ class Workflow:
             return "信息已交给管理员。你可以在此继续补充，管理员将在同一工单回复。"
         if REQUEST_HUMAN.search(text):
             return self._escalate("住户要求人工介入", "REQUESTED")
+        if self.current_photo and text in COMMANDS:
+            text = "上传故障图片"
+        if ticket and text in COMMANDS and self._estimate_under_review(ticket):
+            return session.last_question or "请先补充或重新发送现场证据，完成复核后再确认报价。"
+        objection = bool(QUOTE_OBJECTION.search(text))
+        if ticket and objection and self._estimate_under_review(ticket):
+            return self._escalate("住户对复核中的责任或报价有异议", "QUOTE_DISPUTE")
+        if ticket and ticket["status"] in {"SELF_SERVICE", "AWAITING_ESTIMATE_CONFIRMATION"} and (
+            objection or text in DISPATCH and device_id in {None, ticket["device_id"]}
+        ):
+            quote = self.db.get_estimate(ticket["id"])
+            if quote and quote["status"] == "PENDING_CONFIRMATION":
+                if objection or (
+                    quote["payer"] != "RESIDENT" and quote["quote_id"] == session.shown_estimate_id
+                ):
+                    updated = self.db.update_ticket(
+                        ticket["id"],
+                        "quote_dispute" if objection else "quote_confirm",
+                        actor_id=self.actor or "cli",
+                        note=original if objection else "",
+                        options={key: quote[key] for key in ("quote_id", "version", "resident_payable_cents")},
+                        resident_message=resident_message,
+                    )
+                    session.state = "ESCALATED" if updated["human_control"] else "FINISHED"
+                    session.escalation_reason = updated["reason"] if updated["human_control"] else None
+                    if updated["human_control"]:
+                        return f"工单 {ticket['id']} 已提交管理员复核。{updated['reason']}。"
+                    self.tools.record("assign_ticket", {"status": updated["status"], "reason": updated["reason"]})
+                    return f"已确认费用归属和报价，工单 {ticket['id']} 已派单。当前状态：{STATUSES[updated['status']]}。"
+                session.shown_estimate_id = quote["quote_id"]
+                session.state = "PROPOSING"
+                return self._estimate_text(quote) + "请核对当前版本后确认报价与责任，或提出异议。"
         if (
             ticket
             and ticket["return_count"]
@@ -168,6 +214,8 @@ class Workflow:
             return self._escalate("设备未登记", "UNKNOWN")
         previous_report = session.report
         if attachment_only and not self.current_photo:
+            if ticket and not session.last_question and self._estimate_under_review(ticket):
+                return self._ask(["photo_detail"], session.report, False)
             return session.last_question or "你可以继续用文字描述设备和具体故障现象。"
         if (
             session.last_question
@@ -191,7 +239,10 @@ class Workflow:
         report = session.report
         if detect_hazard(text, report) or report.requested_tool == "request_urgent_review":
             return self._escalate(detect_hazard(text, report) or "紧急诉求", "SAFETY", urgent=True)
-        if report.analysis.get("conflicting_evidence"):
+        photo_damage = self._reported_photo_damage(report, previous_report)
+        words = self.resident_words()
+        admitted = admitted_damage(words, photo_damage[0]) if photo_damage else False
+        if report.analysis.get("conflicting_evidence") or (photo_damage and admitted and CORRECTION.search(words)):
             if ticket and ticket["status"] not in {"RESOLVED", "CANCELLED"}:
                 self.db.record_responsibility_conflict(ticket["id"], self.resident_words(), self.evidence)
             return self._escalate("现有证据存在冲突", "RESPONSIBILITY")
@@ -199,6 +250,16 @@ class Workflow:
         clarification = None
         if not category_locked:
             report, clarification = self._ground_report(report, text)
+            if photo_damage and not report.analysis.get("unsupported_item"):
+                device, symptom = photo_damage
+                if report.requested_tool == "request_human_review" and (
+                    report.analysis.get("clarification_field") in {"symptom", "damage_history"}
+                    or not admitted and report.analysis.get("proposed_responsibility") == "UNDETERMINED"
+                ):
+                    report = replace(report, requested_tool="record_report")
+                report = replace(report, device=device, symptom=symptom)
+                if clarification in {"symptom", "damage_history"}:
+                    clarification = None
             session.report = report
         same_fault = (previous_report.device, previous_report.symptom) == (report.device, report.symptom)
         outcome = report.analysis.get("self_check_outcome")
@@ -276,6 +337,8 @@ class Workflow:
             )
             if not value
         ]
+        if not missing and photo_damage and not admitted:
+            missing.append("damage_history")
         if not missing and clarification == "scope":
             missing.append("scope")
         if len(candidates) > 1 and scope == "DEVICE" and not session.device_id:
@@ -315,12 +378,11 @@ class Workflow:
                 self._message(ticket, original, message_id)
         session.last_question = None
         rule, instruction = self.tools.get_rules(report)
-        authorize = text in DISPATCH
         self_service = (
             (rule, instruction)
             if scope == "DEVICE"
             and rule != DEFAULT_CHECK["rule_id"]
-            and not authorize
+            and text not in DISPATCH
             and text not in QUOTE
             and not QUOTE_QUESTION.search(text)
             and outcome != "STILL_BROKEN"
@@ -338,7 +400,6 @@ class Workflow:
             device_id=session.device_id,
             scope=scope,
             resolved=text in RESOLVE,
-            authorize=authorize,
             self_service=self_service,
             evidence=self.evidence,
         )
@@ -358,24 +419,29 @@ class Workflow:
             ) + f"当前状态：{STATUSES[status]}。"
         session.state = "PROPOSING"
         fault = f"{DEVICES[report.device]} · {SYMPTOMS[report.symptom]}"
+        if photo_damage and admitted and report.device == "air_conditioner" and re.search(r"不制冷|不凉", words):
+            fault += "。本次预估针对可见破损，不制冷的原因待现场诊断"
         acknowledged = ""
         if ticket["device"] != "other" and text not in COMMANDS and not attachment_only:
             detail = (
-                report.detail if report.detail and report.detail != previous_report.detail else text[:120]
+                report.detail if not self.current_photo and report.detail and report.detail != previous_report.detail else text[:120]
             )
             acknowledged = f"已记录补充情况：{detail.rstrip('。！？.!?')}。\n"
         estimate = self.db.get_estimate(updated["id"])
+        session.shown_estimate_id = estimate["quote_id"] if estimate else None
         price = self._estimate_text(estimate) if estimate else ""
         if outcome == "RESTORED" and updated["self_service_rule"]:
             return f"{acknowledged}目前已恢复的话，可以选择「已恢复」结束本次报修。"
         if status == "SELF_SERVICE":
             return (
                 f"{acknowledged}{fault}。{instruction}\n{price}"
-                "恢复后请选择「已恢复」。如仍需维修，可以查看预估报价。"
+                "恢复后请选择「已恢复」。如仍需维修，请确认费用归属和报价后派单，也可以提出异议。"
             )
         if status == "AWAITING_ESTIMATE_CONFIRMATION":
+            next_step = "已记录自查后仍有故障，建议安排上门诊断。" if outcome == "STILL_BROKEN" else ""
             return (
-                f"{acknowledged}{fault}。\n{price}" "请在「我的报修」核对当前预估报价，再确认费用或提出异议。"
+                f"{acknowledged}{fault}。{next_step}\n{price}"
+                "请核对费用归属和报价。确认派单前需同意当前版本，如有异议可提交管理员。"
             )
         next_step = (
             "已记录自查后仍有故障，建议安排上门诊断。"
@@ -383,6 +449,27 @@ class Workflow:
             else instruction
         )
         return f"{acknowledged}{fault}。{next_step}\n{price}" "如需上门诊断，请在核对报价后选择「确认派单」。"
+
+    def _estimate_under_review(self, ticket):
+        estimate = self.db.get_estimate(ticket["id"])
+        return estimate and estimate["status"] == "EVIDENCE_REVIEW"
+
+    def _reported_photo_damage(self, report, previous):
+        if not (
+            self.current_photo or "damage_history" in self.session.missing_information
+            or previous.symptom in {"damage", "tap_damage"}
+        ):
+            return None
+        photo = next((item for item in reversed(self.photo_evidence) if item["visible_damage"]), None)
+        if not photo or not photo["visible_damage"]:
+            return None
+        device = photo["device_type"]
+        symptom = photo["visible_symptom"] or ("tap_damage" if device == "plumbing" else "damage")
+        if (device, symptom) not in FAULT_TYPES.values() or report.device not in {None, device}:
+            return None
+        if previous.device not in {None, device}:
+            return None
+        return device, symptom
 
     def _ground_report(self, report, latest):
         words = self.resident_words()
@@ -519,10 +606,10 @@ class Workflow:
             f"预估总价 ¥{total:.2f}（模拟，含上门 ¥{items['visit_fee_cents'] / 100:.2f}、"
             f"人工 ¥{items['labor_fee_cents'] / 100:.2f}、配件 ¥{items['parts_fee_cents'] / 100:.2f}）。"
         )
-        if estimate["purpose"] == "REFERENCE":
-            return line + "自查可继续，需上门时可查看承担方和住户应付金额。\n"
         payer = {"PROPERTY": "物业承担", "WARRANTY": "保修", "RESIDENT": "住户承担"}[estimate["payer"]]
-        return line + f"{payer}，住户预估应付 ¥{estimate['resident_payable_cents'] / 100:.2f}。\n"
+        summary = (estimate.get("responsibility_basis") or "").rstrip("。！？.!?")
+        basis = f"判定依据：{summary}。" if summary else ""
+        return line + f"费用归属：{payer}，住户预估应付 ¥{estimate['resident_payable_cents'] / 100:.2f}。{basis}\n"
 
     @staticmethod
     def _scope(report):
@@ -606,7 +693,7 @@ class Workflow:
         return ticket
 
     def _message(self, ticket, text, message_id):
-        self.db.log_message(
+        return self.db.log_message(
             ticket["id"], self.conversation_id, "resident", self.actor or "cli", text, message_id=message_id
         )
 

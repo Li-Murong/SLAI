@@ -8,11 +8,21 @@ function filteredTickets() {
 
 function reviewQueue() {
   const pending = state.data.reviews.filter(r => r.status === "PENDING");
+  const historical = state.data.reviews.filter(r => r.status === "DISPATCHED" && state.data.tickets.some(
+    t => t.id === r.ticket_id && t.manual_dispatch && t.status === "RESOLVED" && t.completed_at && !t.closure_code
+  ));
+  const inField = state.data.tickets.filter(t => t.manual_dispatch && t.human_control && t.queue &&
+    !pending.some(r => r.ticket_id === t.id));
   const returned = new Set(state.data.tickets.filter(t => t.return_count).map(t => t.id));
-  return `<section class="panel records-panel"><div class="panel-header"><h2>人工处理中心</h2><span class="count">${pending.length}</span></div>
+  return `<section class="panel records-panel"><div class="panel-header"><h2>人工处理中心</h2><span class="count">${pending.length + historical.length}</span></div>
     ${pending.length ? pending.map(r => `<article class="review-item"><strong>${r.urgent ? "紧急 · " : ""}${returned.has(r.ticket_id) ? "退单工单 · " : ""}${esc(r.unit_id || "房间待核对")} · ${esc(r.reason)}</strong>
     <p>${esc(r.original_text || r.detail)}</p><small>${time(r.created_at)} · ${esc(r.id)}</small>
-    <button class="button secondary compact" data-review="${esc(r.id)}">处理事项</button></article>`).join("") : '<p class="review-item">当前没有待复核事项</p>'}</section>`;
+    <button class="button secondary compact" data-review="${esc(r.id)}">处理事项</button></article>`).join("") : historical.length ? "" : '<p class="review-item">当前没有待复核事项</p>'}
+    ${historical.map(r => `<article class="review-item"><strong>${esc(r.unit_id)} 房 · 历史完工结果待复核</strong>
+      <p>${esc(r.ticket_id)}</p><button class="button secondary compact" data-receive-result="${esc(r.id)}">接收并复核完工结果</button></article>`).join("")}
+    ${inField.length ? `<details><summary>已人工派单 · 等待师傅反馈（${inField.length}）</summary>
+      ${inField.map(t => `<article class="review-item"><strong>${esc(t.unit_id)} 房 · ${esc(t.technician_name)}</strong>
+        <p>${esc(t.repair_content || "尚未提交现场结果")}</p><button class="text-button" data-detail="${esc(t.id)}">查看工单</button></article>`).join("")}</details>` : ""}</section>`;
 }
 
 function adminPage() {

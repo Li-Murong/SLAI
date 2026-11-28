@@ -23,7 +23,11 @@ class Reviews:
         options = options or {}
         with self.connection(write=True) as conn:
             review = self.lookup(conn, "SELECT * FROM reviews WHERE id=?", (review_id,))
-            if not review or review["status"] != "PENDING":
+            if not review:
+                raise ValueError("人工事项不存在")
+            if action == "review_receive_result":
+                return self.receive_historical_result(conn, review, actor_id)
+            if review["status"] != "PENDING":
                 raise ValueError("人工事项已处理或不存在")
             now = self.now()
             ticket = self.ticket(conn, review["ticket_id"]) if review["ticket_id"] else None
@@ -41,9 +45,27 @@ class Reviews:
                 )
             tid = ticket["id"] if ticket else None
             status = "PENDING"
+            feedback_pending = bool(ticket and ticket["status"] == "AWAITING_ADMIN_CONFIRMATION")
+            if feedback_pending:
+                feedback = json.loads(review["evidence_json"])["technician_feedback"]
+                if options.get("feedback_id", feedback["message_id"]) != feedback["message_id"]:
+                    raise ValueError("维修反馈已更新，请刷新后复核")
+                if action == "review_release":
+                    raise ValueError("请先复核现场结果，选择关单、安排诊断或处理报价")
+                if action == "review_responsibility" and feedback["kind"] != "DIAGNOSIS":
+                    raise ValueError("需要维修报价时，请先安排师傅提交诊断方案及费用明细")
+                if action in {"review_close", "review_responsibility"} and review["category"] == "SAFETY" and options.get("safety_confirmed") is not True:
+                    raise ValueError("请先核实现场安全并确认风险已排除")
             if action == "review_dispatch":
+                if feedback_pending and options.get("continue_repair"):
+                    raise ValueError("请根据本次反馈重新核实维修方案")
                 if device not in DEVICES or ticket["status"] in TERMINAL:
                     raise ValueError("请选择有效维修专业")
+                estimate = billing.latest(conn, tid, "ESTIMATED")
+                if review["category"] in {"QUOTE_DISPUTE", "RESPONSIBILITY"} and estimate and (
+                    estimate["purpose"] == "REPAIR" and estimate["status"] in {"PENDING_CONFIRMATION", "EVIDENCE_REVIEW", "DISPUTED"}
+                ):
+                    raise ValueError("请先核实费用归属和报价，由住户确认后派单")
                 job, person = self.job_person(conn, tid)
                 if job and job.status == "RUNNING":
                     raise ValueError("请先确认安全暂停，再调整正在执行的任务")
@@ -136,7 +158,23 @@ class Reviews:
                     if previous_quote and previous_quote["purpose"] == "DIAGNOSIS":
                         billing.supersede(conn, tid, "ESTIMATED")
                     self.assign(conn, updated, now, preferred=assignee, manual=True)
+                artifacts.message(conn, tid, None, "admin", actor_id, note, now)
+                if feedback_pending and not continue_repair:
+                    conn.execute("UPDATE tickets SET diagnosis_json=NULL,completed_at=NULL WHERE id=?", (tid,))
                 status = "DISPATCHED"
+            elif action == "review_close" and feedback_pending:
+                if scheduling.live_job(conn, tid):
+                    raise ValueError("工单仍有有效任务，请先核实现场进度")
+                conn.execute(
+                    """UPDATE tickets SET human_control=0,closed_at=?,closure_code='ADMIN_CONFIRMED'
+                       WHERE id=?""", (now.isoformat(), tid)
+                )
+                conn.execute("UPDATE fault_reports SET active=0 WHERE ticket_id=?", (tid,))
+                conn.execute("""UPDATE quotes SET status='SUPERSEDED' WHERE ticket_id=?
+                                AND status IN ('PENDING_CONFIRMATION','EVIDENCE_REVIEW')""", (tid,))
+                artifacts.message(conn, tid, None, "admin", actor_id, note, now)
+                self.transition(conn, ticket, "RESOLVED", "review_close", actor_id, note)
+                status = "CLOSED"
             elif action == "review_close":
                 if tid and ticket["status"] not in TERMINAL:
                     self.update_ticket(tid, "cancel", note=note, actor_id=actor_id)
@@ -177,6 +215,8 @@ class Reviews:
                 fault = options.get("fault_type")
                 category = FAULT_TYPES.get(fault) if isinstance(fault, str) else None
                 job = scheduling.live_job(conn, tid)
+                if feedback_pending and feedback["kind"] == "DIAGNOSIS" and category != (ticket["device"], ticket["symptom"]):
+                    raise ValueError("更换诊断范围请重新安排上门，由师傅提交对应方案")
                 if not category or (job and category != (ticket["device"], ticket["symptom"])):
                     raise ValueError("请选择有效故障，已排任务的专业变更需重新协调")
                 new_asset = ticket["device_id"] if category[0] == ticket["device"] else None
@@ -252,6 +292,7 @@ class Reviews:
                         override=payer,
                         route=False,
                         reviewed_prices=reviewed_prices,
+                        assessment_reason=note,
                     )
                     if self.ticket(conn, tid)["status"] != "AWAITING_REVIEW":
                         conn.execute("UPDATE reviews SET category='RESPONSIBILITY' WHERE id=?", (review_id,))
@@ -304,6 +345,29 @@ class Reviews:
                 tid,
             )
             return self.lookup(conn, "SELECT * FROM reviews WHERE id=?", (review_id,))
+
+    def receive_historical_result(self, conn, review, actor):
+        ticket = self.ticket(conn, review["ticket_id"])
+        if (not ticket or review["status"] != "DISPATCHED" or not ticket["manual_dispatch"]
+                or ticket["status"] != "RESOLVED" or not ticket["completed_at"] or ticket["closure_code"]):
+            raise ValueError("此工单没有待复核的历史完工结果")
+        tid = ticket["id"]
+        event = self.lookup(conn, """SELECT * FROM events WHERE ticket_id=? AND kind='update_ticket'
+            AND json_extract(detail,'$.action')='resolve' ORDER BY rowid DESC LIMIT 1""", (tid,))
+        if not event or scheduling.live_job(conn, tid):
+            raise ValueError("缺少可核实的完工记录或工单仍有有效任务")
+        detail = json.loads(event["detail"])
+        feedback = {"kind": "REPAIR_RESULT", "message_id": event["id"], "reported_at": event["created_at"],
+                    "technician_id": ticket["assignee"], "actor_id": detail["actor_id"],
+                    "note": detail.get("note") or ticket["repair_content"],
+                    "attachment_ids": [i["attachment_id"] for i in self.evidence_records(conn, tid)
+                                       if i["uploaded_by"] == detail["actor_id"] and i["uploaded_at"] <= event["created_at"]]}
+        conn.execute("UPDATE tickets SET closed_at=NULL WHERE id=?", (tid,))
+        reason = "管理员已接收历史完工反馈，待复核"
+        self.escalate(conn, ticket, reason, review["category"], review["urgent"], {"technician_feedback": feedback})
+        self.transition(conn, ticket, "AWAITING_ADMIN_CONFIRMATION", "review_receive_result", actor, reason,
+                        original_closed_at=ticket["closed_at"], source_event=event["id"])
+        return self.lookup(conn, "SELECT * FROM reviews WHERE id=?", (review["id"],))
 
     def update_incident(self, incident_id, action, actor, note, preferred=None):
         states = {
@@ -368,6 +432,7 @@ class Reviews:
                             evidence=self.evidence_records(conn, tid),
                         )
                     else:
+                        billing.supersede(conn, tid)
                         conn.execute(
                             "UPDATE tickets SET human_control=0,closed_at=?,closure_code='INCIDENT_RESOLVED' WHERE id=?",
                             (now.isoformat(), tid),

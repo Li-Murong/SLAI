@@ -87,8 +87,12 @@ function workActions(ticket, canStart) {
   if (ticket.status === "ACCEPTED" && canStart) {
     actions.push(button("start", job?.task_type === "DIAGNOSIS" ? "开始诊断" : "开始维修", {primary: true}));
   }
-  if (ticket.status === "DIAGNOSING") actions.push(button("diagnose", "提交诊断与实际报价", {primary: true, v2: true}));
-  if (ticket.status === "IN_PROGRESS") actions.push(button("resolve", "完成维修", {primary: true}));
+  const manual = ticket.manual_dispatch && ticket.human_control;
+  if (manual && job?.task_type === "DIAGNOSIS" && ["ACCEPTED", "DIAGNOSING"].includes(ticket.status)) {
+    actions.push(button("field_feedback", "提交现场反馈给管理员", {primary: true, v2: true}));
+  }
+  if (ticket.status === "DIAGNOSING") actions.push(button("diagnose", manual ? "提交维修方案给管理员" : "提交诊断与实际报价", {primary: true, v2: true}));
+  if (ticket.status === "IN_PROGRESS") actions.push(button("resolve", manual ? "提交完工结果给管理员" : "完成维修", {primary: true}));
   if (ticket.status === "ON_HOLD") actions.push(button("resume", "恢复入队", {primary: true}));
   if (["IN_PROGRESS", "AWAITING_ACTUAL_CONFIRMATION"].includes(ticket.status)) {
     actions.push(button("diagnose", "更新方案与实际报价", {v2: true}));
@@ -127,7 +131,7 @@ function workDetail(ticket, byGroup) {
       ${originalReport(ticket)}
       <div class="record-heading"><h3>维修记录</h3></div>
       ${canEdit ? `<label class="sr-only" for="repair-note">维修内容</label><textarea id="repair-note" data-ticket="${esc(ticket.id)}" class="record-textarea" rows="4" maxlength="2000" placeholder="记录检查、维修内容与结果">${esc(note)}</textarea>
-        <div class="note-save"><button class="text-button" data-action="note" data-id="${esc(ticket.id)}">保存记录 ${icon("check")}</button></div>`
+        <div class="note-save"><button class="text-button" data-action="note" data-id="${esc(ticket.id)}">保存进度记录 ${icon("check")}</button></div>`
         : `<div class="read-only-note">${esc(ticket.repair_content || (ticket.status === "PENDING_ACCEPTANCE" ? "接单后可记录维修内容。" : "暂无维修记录。"))}</div>`}
       ${ticketFacts(ticket)}${job ? uploadControls(ticket.id) : ""}
       <details class="detail-timeline"><summary>工单动态</summary>${timeline(ticket)}</details>

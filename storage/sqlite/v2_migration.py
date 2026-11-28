@@ -72,6 +72,23 @@ def seed(conn, now):
         scheduling.migrate_queue(conn, now)
         migrate_conversation_audit(conn, now)
         conn.execute("INSERT OR IGNORE INTO audit_pending(ticket_id) SELECT id FROM tickets")
+    if conn.execute("INSERT OR IGNORE INTO schema_migrations VALUES (3)").rowcount:
+        affected = conn.execute(
+            """UPDATE quotes SET status='PENDING_CONFIRMATION'
+               WHERE quote_type='ESTIMATED' AND status='NOT_REQUIRED' AND EXISTS (
+                   SELECT 1 FROM tickets t WHERE t.id=quotes.ticket_id
+                   AND t.status IN ('COLLECTING','SELF_SERVICE','UNASSIGNED','AWAITING_ESTIMATE_CONFIRMATION','AWAITING_REVIEW')
+                   AND (t.authorized=0 OR NOT EXISTS (SELECT 1 FROM assignments a WHERE a.ticket_id=t.id)))
+               RETURNING ticket_id"""
+        ).fetchall()
+        for row in affected:
+            conn.execute("UPDATE tickets SET authorized=0 WHERE id=?", (row["ticket_id"],))
+            artifacts.dirty(conn, row["ticket_id"])
+        conn.execute(
+            """UPDATE tickets SET status='AWAITING_ESTIMATE_CONFIRMATION'
+               WHERE status IN ('COLLECTING','UNASSIGNED') AND EXISTS (SELECT 1 FROM quotes q
+               WHERE q.ticket_id=tickets.id AND q.quote_type='ESTIMATED' AND q.status='PENDING_CONFIRMATION')"""
+        )
 
 
 def migrate_conversation_audit(conn, now):

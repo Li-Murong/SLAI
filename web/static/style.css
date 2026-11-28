@@ -92,3 +92,6 @@
   #work-detail { scroll-margin-top: 16px; }
 }
 .inquiry-progress { margin: 10px 24px 0; color: #5d6675; font-size: 12px; }
+.resident-quote .quote-card { margin: 12px 24px 0; background: #fffaf5; border-color: #eed4c1; }
+.resident-quote .quote-card p { color: #465160; overflow-wrap: anywhere; }
+@media (max-width: 760px) { .resident-quote .quote-card { margin-inline: 14px; } }

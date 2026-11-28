@@ -60,7 +60,8 @@ class TicketOperations:
         unit_id=None,
         actor_id=None,
         minutes=None,
-        options=None
+        options=None,
+        resident_message=None,
     ):
         with self.connection(write=True) as conn:
             ticket = self.ticket(conn, ticket_id)
@@ -76,6 +77,13 @@ class TicketOperations:
             job, person = self.job_person(conn, ticket_id)
             previous = status = ticket["status"]
             options = options or {}
+            if options.get("queue_item_id") is not None and (
+                not job or job.queue_item_id != options["queue_item_id"]
+            ):
+                raise ValueError("任务已更新，请刷新后核对")
+            manual = ticket["manual_dispatch"] and ticket["human_control"]
+            if action == "cancel" and previous == "AWAITING_ADMIN_CONFIRMATION" and options.get("role") == "resident":
+                raise ValueError("维修反馈待管理员复核，可向管理员补充说明")
             if action == "cancel" and previous not in TERMINAL:
                 if job:
                     person.finish_job(job, now, "CANCELLED")
@@ -109,6 +117,14 @@ class TicketOperations:
                     "UPDATE tickets SET started_at=COALESCE(started_at,?) WHERE id=?",
                     (now.isoformat(), ticket_id),
                 )
+            elif action == "field_feedback" and manual and job and job.task_type == "DIAGNOSIS" and (
+                previous in {"ACCEPTED", "DIAGNOSING"} and job.status in {"QUEUED", "RUNNING"}
+            ):
+                if not note.strip():
+                    raise ValueError("请填写现场情况及处理结果")
+                person.finish_job(job, now)
+                scheduling.save_job(conn, job, now)
+                return self.review_worker_feedback(conn, ticket, job, actor_id, note, now, "FIELD_REPORT")
             elif (
                 action == "resolve"
                 and previous == "IN_PROGRESS"
@@ -126,10 +142,23 @@ class TicketOperations:
                     raise ValueError("完成时间不能早于开工时间或晚于当前时间")
                 person.finish_job(job, end)
                 completed_at = end.isoformat()
+                if not ticket["legacy"]:
+                    actual = billing.latest(conn, ticket_id, "ACTUAL")
+                    if (
+                        not actual or actual["status"] not in {"CONFIRMED", "NOT_REQUIRED"}
+                        or actual["payer"] != ticket["responsibility"]
+                    ):
+                        raise ValueError("维修授权发生变化，请先核实实际报价")
                 conn.execute(
-                    "UPDATE tickets SET completed_at=?,closed_at=?,repair_content=? WHERE id=?",
-                    (completed_at, completed_at, note or ticket["repair_content"], ticket_id),
+                    "UPDATE tickets SET completed_at=?,repair_content=? WHERE id=?",
+                    (completed_at, note or ticket["repair_content"], ticket_id),
                 )
+                if manual:
+                    if not note.strip():
+                        raise ValueError("请填写完工结果")
+                    scheduling.save_job(conn, job, now)
+                    return self.review_worker_feedback(conn, ticket, job, actor_id, note, now, "REPAIR_RESULT")
+                conn.execute("UPDATE tickets SET closed_at=? WHERE id=?", (completed_at, ticket_id))
                 if not self.lookup(
                     conn, "SELECT id FROM reviews WHERE ticket_id=? AND status='PENDING'", (ticket_id,)
                 ):
@@ -166,27 +195,38 @@ class TicketOperations:
             ):
                 return self.submit_diagnosis(conn, ticket, job, person, now, actor_id, minutes, note, options)
             elif action in {"quote_confirm", "quote_dispute"}:
-                return self.decide_quote(conn, ticket, action, options, actor_id, note, now)
+                return self.decide_quote(conn, ticket, action, options, actor_id, note, now, resident_message)
             elif action == "message":
                 if not note:
                     raise ValueError("请输入消息")
                 artifacts.message(conn, ticket_id, None, options["role"], actor_id, note, now)
             else:
                 raise ValueError("工单当前状态不允许此操作")
-            if action == "resolve" and not ticket["legacy"]:
-                actual = billing.latest(conn, ticket_id, "ACTUAL")
-                if (
-                    not actual
-                    or actual["status"] not in {"CONFIRMED", "NOT_REQUIRED"}
-                    or actual["payer"] != ticket["responsibility"]
-                ):
-                    raise ValueError("维修授权发生变化，请先核实实际报价")
             if job:
                 scheduling.save_job(conn, job, now)
             self.transition(
                 conn, ticket, status, action, actor_id, note, completed_at=completed_at, minutes=minutes
             )
             return self.ticket(conn, ticket_id)
+
+    def review_worker_feedback(self, conn, ticket, job, actor, note, now, kind, *, hazard=False):
+        tid = ticket["id"]
+        attachments = [item["attachment_id"] for item in self.evidence_records(conn, tid)
+                       if item["uploaded_by"] == actor]
+        message_id = artifacts.message(conn, tid, None, "technician", actor, note, now, attachments)
+        feedback = {"kind": kind, "message_id": message_id, "technician_id": job.technician_id,
+                    "queue_item_id": job.queue_item_id, "actor_id": actor, "note": note,
+                    "attachment_ids": attachments}
+        self.record_event(conn, ticket["request_id"], "technician_feedback", feedback, tid)
+        prior = self.lookup(conn, "SELECT category FROM reviews WHERE ticket_id=?", (tid,))
+        category = prior["category"] if prior and prior["category"] in {"SAFETY", "GROUP_INCIDENT"} else "TECHNICIAN_FEEDBACK"
+        if hazard or detect_hazard(note):
+            category = "SAFETY"
+        reason = "维修工已提交完工结果，待管理员验收" if kind == "REPAIR_RESULT" else "维修工已提交现场反馈，待管理员复核"
+        conn.execute("UPDATE tickets SET repair_content=? WHERE id=?", (note, tid))
+        self.escalate(conn, ticket, reason, category, category == "SAFETY", {"technician_feedback": feedback})
+        self.transition(conn, ticket, "AWAITING_ADMIN_CONFIRMATION", "submit_feedback", actor, reason)
+        return self.ticket(conn, tid)
 
     @staticmethod
     def validate_minutes(minutes):
@@ -235,6 +275,11 @@ class TicketOperations:
             "evidence_ids": technician_images,
             "suggested_responsibility": suggested,
         }
+        damage_scope_changed = (
+            ticket["symptom"] in {"damage", "tap_damage"} and category[1] != ticket["symptom"]
+            and ticket["responsibility"] == "RESIDENT"
+            and any(item["analysis"].get("visible_damage") for item in attachments)
+        )
         conn.execute(
             "UPDATE tickets SET symptom=?,diagnosis_json=? WHERE id=?",
             (category[1], json.dumps(diagnosis, ensure_ascii=False), tid),
@@ -268,15 +313,19 @@ class TicketOperations:
             override=override,
             evidence=technician_images + resident_evidence,
             words=words,
-            conflict=suggested == "UNDETERMINED",
+            conflict=suggested == "UNDETERMINED" or damage_scope_changed,
             onsite_cause=cause,
             observed_damage=any(x["analysis"].get("visible_damage") for x in attachments),
         )
         self.record_event(conn, ticket["request_id"], "diagnosis", diagnosis, tid)
         ticket = self.ticket(conn, tid)
-        if detect_hazard("。".join((cause, note))) or any(
+        hazard = detect_hazard("。".join((cause, note, plan))) or any(
             x["analysis"].get("potential_hazards") for x in attachments
-        ):
+        )
+        if ticket["manual_dispatch"] and ticket["human_control"]:
+            billing.supersede(conn, tid, "ACTUAL")
+            return self.review_worker_feedback(conn, ticket, job, actor, note, now, "DIAGNOSIS", hazard=hazard)
+        if hazard:
             return self.escalate(conn, ticket, "现场诊断涉及安全风险", "SAFETY", True)
         if payer == "UNDETERMINED":
             return self.escalate(conn, ticket, "现场诊断后责任证据不足", "RESPONSIBILITY", False)
@@ -332,10 +381,13 @@ class TicketOperations:
         )
         return self.ticket(conn, tid)
 
-    def decide_quote(self, conn, ticket, action, options, actor, note, now):
-        phase = {"AWAITING_ESTIMATE_CONFIRMATION": "ESTIMATED", "AWAITING_ACTUAL_CONFIRMATION": "ACTUAL"}.get(
-            ticket["status"]
-        )
+    def decide_quote(self, conn, ticket, action, options, actor, note, now, resident_message):
+        if ticket["status"] in {"SELF_SERVICE", "AWAITING_ESTIMATE_CONFIRMATION"}:
+            phase = "ESTIMATED"
+        elif ticket["status"] == "AWAITING_ACTUAL_CONFIRMATION":
+            phase = "ACTUAL"
+        else:
+            phase = None
         quote = billing.latest(conn, ticket["id"], phase) if phase else None
         diagnosis_fee = bool(quote and quote["purpose"] == "DIAGNOSIS" and ticket["manual_dispatch"])
         if (
@@ -350,13 +402,13 @@ class TicketOperations:
             )
         ):
             raise ValueError("报价已变化或工单当前不可确认，请刷新核对")
-        mid = artifacts.message(
+        mid = resident_message or artifacts.message(
             conn,
             ticket["id"],
             None,
             "resident",
             actor,
-            note or ("确认报价" if action == "quote_confirm" else "对报价有异议"),
+            note or ("确认费用归属和报价" if action == "quote_confirm" else "对费用归属或报价有异议"),
             now,
         )
         if action == "quote_dispute":
@@ -368,7 +420,7 @@ class TicketOperations:
                 {"quote_id": quote["quote_id"], "actor_id": actor, "note": note},
                 ticket["id"],
             )
-            return self.escalate(conn, ticket, "住户报价异议", "QUOTE_DISPUTE", False)
+            return self.escalate(conn, ticket, "住户对费用归属或报价有异议", "QUOTE_DISPUTE", False)
         conn.execute(
             "UPDATE quotes SET status='CONFIRMED',confirmed_by=?,confirmed_at=?,confirmation_message_id=? WHERE quote_id=?",
             (actor, now.isoformat(), mid, quote["quote_id"]),
@@ -377,7 +429,15 @@ class TicketOperations:
             conn,
             ticket["request_id"],
             "quote_confirm",
-            {"quote_id": quote["quote_id"], "actor_id": actor, "message_id": mid},
+            {
+                "quote_id": quote["quote_id"],
+                "version": quote["version"],
+                "assessment_id": quote["assessment_id"],
+                "payer": quote["payer"],
+                "resident_payable_cents": quote["resident_payable_cents"],
+                "actor_id": actor,
+                "message_id": mid,
+            },
             ticket["id"],
         )
         if phase == "ESTIMATED":

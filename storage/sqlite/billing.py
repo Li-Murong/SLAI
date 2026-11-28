@@ -106,6 +106,8 @@ def assessment(
         observed_damage=observed_damage,
         onsite_cause=onsite_cause,
     )
+    if phase == "PRELIMINARY" and payer == "RESIDENT" and observed_damage and ticket["symptom"] in {"damage", "tap_damage"}:
+        summary = "住户说明本人造成损坏，照片显示对应部位破损。本次责任和预估费用仅针对该处破损"
     if override:
         payer, rule, summary = override, RULES["manual_rule"], reason
     aid = f"A-{uuid4().hex}"
@@ -149,6 +151,20 @@ def latest(conn, ticket_id, quote_type):
     return dict(row) if row else None
 
 
+def quote_assessment(conn, assessment_id):
+    return conn.execute(
+        "SELECT assessment_summary, rule_ids FROM assessments WHERE assessment_id=?", (assessment_id,)
+    ).fetchone()
+
+
+def present_quote(conn, quote):
+    basis = quote_assessment(conn, quote["assessment_id"])
+    summary = basis["assessment_summary"] if basis else None
+    if quote["purpose"] == "DIAGNOSIS":
+        summary = "本次费用用于管理员安排的现场诊断，维修费用归属将在核实后另行说明。"
+    return {**quote, "line_items": json.loads(quote["line_items"]), "responsibility_basis": summary}
+
+
 def quote(conn, ticket, quote_type, line_items, rules, now, actor, *, purpose="REPAIR", payer_override=None):
     total = sum(line_items.values())
     payer = payer_override or ticket["responsibility"]
@@ -162,9 +178,12 @@ def quote(conn, ticket, quote_type, line_items, rules, now, actor, *, purpose="R
         and current["payer"] == payer
         and current["purpose"] == purpose
         and quote_type == "ESTIMATED"
+        and quote_assessment(conn, current["assessment_id"]) == quote_assessment(conn, ticket["assessment_id"])
     ):
         return current
     supersede(conn, ticket["id"], quote_type)
+    if quote_type == "ESTIMATED":
+        conn.execute("UPDATE tickets SET authorized=0 WHERE id=?", (ticket["id"],))
     conn.execute(
         """INSERT INTO quotes(quote_id,ticket_id,quote_type,version,payer,line_items,total_amount_cents,
         resident_payable_cents,assessment_id,price_rule_ids,status,created_by,created_at,purpose) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -179,7 +198,7 @@ def quote(conn, ticket, quote_type, line_items, rules, now, actor, *, purpose="R
             payable,
             ticket["assessment_id"],
             json.dumps(rules),
-            "PENDING_CONFIRMATION" if payer == "RESIDENT" else "NOT_REQUIRED",
+            "PENDING_CONFIRMATION" if quote_type == "ESTIMATED" or payer == "RESIDENT" else "NOT_REQUIRED",
             actor,
             now.isoformat(),
             purpose,

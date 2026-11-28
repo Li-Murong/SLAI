@@ -77,6 +77,8 @@ class Database(TicketIntake, TicketOperations, TicketReturns, Reviews):
                 "urgent": "INTEGER NOT NULL DEFAULT 0",
                 **dict.fromkeys(
                     (
+                        "photo_review_id",
+                        "photo_review_until",
                         "held_from",
                         "hold_reason",
                         "blocked_by",
@@ -332,10 +334,10 @@ class Database(TicketIntake, TicketOperations, TicketReturns, Reviews):
                 ticket["queue"] = queue_by_ticket.get(tid)
                 ticket["wait_minutes"] = (ticket["queue"] or {}).get("wait_minutes")
                 ticket["quotes"] = [
-                    quote for phase in ("ESTIMATED", "ACTUAL") if (quote := billing.latest(conn, tid, phase))
+                    billing.present_quote(conn, quote)
+                    for phase in ("ESTIMATED", "ACTUAL")
+                    if (quote := billing.latest(conn, tid, phase))
                 ]
-                for quote in ticket["quotes"]:
-                    quote["line_items"] = json.loads(quote["line_items"])
                 ticket["assessment"] = self.lookup(
                     conn, "SELECT * FROM assessments WHERE assessment_id=?", (ticket["assessment_id"],)
                 )

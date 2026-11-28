@@ -17,6 +17,7 @@ from maintenance.domain.identity import Principal
 from maintenance.domain.models import Report
 from maintenance.services.maintenance import MaintenanceService
 from maintenance_agent.providers.demo import DemoAgent
+from storage.sqlite import scheduling
 from storage.sqlite.conversations import SQLiteConversations
 from storage.sqlite.database import Database, SCHEMA
 
@@ -220,6 +221,21 @@ class SchedulingTests(V2Case):
                 )
             )
         self.assertEqual(len(set(ids)), 1)
+        estimate = self.db.get_estimate(ids[0])
+        self.assertIsNone(self.db.get_ticket(ids[0])["assignee"])
+
+        def confirm(_):
+            try:
+                db = Database(self.path, clock=lambda: self.clock)
+                return db.update_ticket(
+                    ids[0], "quote_confirm", actor_id="r203",
+                    options={key: estimate[key] for key in ("quote_id", "version", "resident_payable_cents")},
+                )["status"]
+            except ValueError:
+                return None
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            self.assertEqual(list(pool.map(confirm, range(6))).count("PENDING_ACCEPTANCE"), 1)
         with self.db.connection(write=True) as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM assignments").fetchone()[0], 1)
             with self.assertRaises(sqlite3.IntegrityError):
@@ -381,7 +397,7 @@ class InquiryAndSelfServiceTests(V2Case):
         self.assertEqual((review["ticket_id"], review["category"]), (ticket_id, "INQUIRY_LIMIT"))
         self.assertEqual(self.db.audit(ticket_id, self.admin)["quotes"], [])
 
-    def upload_picture(self, conversation, *, consent=True):
+    def upload_picture(self, conversation, *, consent=True, **fields):
         png = BytesIO()
         Image.new("RGB", (20, 20)).save(png, "PNG")
         return self.app.upload(
@@ -389,9 +405,138 @@ class InquiryAndSelfServiceTests(V2Case):
                 "image": base64.b64encode(png.getvalue()).decode(),
                 "consent": consent,
                 "conversation_id": conversation["conversation_id"],
+                **fields,
             },
             self.resident(),
         )
+
+    def damage_photo(self):
+        return {
+            "status": "ANALYZED", "device_type": "air_conditioner", "image_quality": "CLEAR",
+            "visible_damage": True, "visible_symptom": "damage",
+            "description": "空调外壳右下角有一道裂缝。", "observations": ["空调外壳右下角开裂"],
+        }
+
+    def test_photo_review_blocks_old_quote_then_reprices_same_ticket_after_restart(self):
+        ticket, conversation = self.case("空调不制冷", dispatch=False)
+        old = self.quote(ticket, "ESTIMATED")
+        def analyze(raw, mime):
+            with self.assertRaises(ValueError):
+                self.accept_quote(ticket, "ESTIMATED")
+            return self.damage_photo()
+        self.app.vision = Mock(analyze=analyze)
+        asked = self.upload_picture(conversation)
+        self.assertEqual(asked["session"]["missing_information"], ["damage_history"])
+        self.assertFalse(self.app.snapshot(self.admin)["reviews"])
+        self.restart()
+        self.assertEqual(self.quote(ticket, "ESTIMATED")["status"], "EVIDENCE_REVIEW")
+        self.assertEqual(self.chat("确认派单", conversation=asked)["state"], "CLARIFYING")
+        with self.assertRaises(ValueError):
+            self.accept_quote(ticket, "ESTIMATED")
+        answer = self.chat("我搬东西时撞坏了空调外壳。", conversation=asked)
+        self.assertEqual(answer["session"]["ticket_id"], ticket["id"])
+        self.assertEqual(answer["session"]["inquiry_count"], asked["session"]["inquiry_count"])
+        self.assertIn("不制冷的原因待现场诊断", answer["messages"][-1]["content"])
+        quote = self.quote(ticket, "ESTIMATED")
+        self.assertEqual((quote["payer"], quote["version"], quote["resident_payable_cents"]), ("RESIDENT", 2, 23000))
+        self.assertIsNone(self.db.get_ticket(ticket["id"])["assignee"])
+        with self.assertRaises(ValueError):
+            self.accept_quote(ticket, "ESTIMATED", quote_id=old["quote_id"], version=1, resident_payable_cents=0)
+        booked = self.accept_quote(ticket, "ESTIMATED")
+        self.act(booked, "accept")
+        self.act(booked, "start")
+        outside_estimate = self.diagnose(booked, fault_type="air_conditioner_not_cooling", cause="制冷系统故障待核实")
+        self.assertEqual(outside_estimate["responsibility"], "UNDETERMINED")
+        self.assertTrue(outside_estimate["human_control"])
+        self.assertFalse(any(q["quote_type"] == "ACTUAL" for q in self.db.audit(ticket["id"], self.admin)["quotes"]))
+
+    def test_photo_note_in_one_turn_and_idempotent_retry(self):
+        ticket, conversation = self.case("空调不制冷", dispatch=False)
+        self.app.vision = Mock()
+        self.app.vision.analyze.return_value = self.damage_photo()
+        payload = dict(message_id=uuid4().hex, note="我不小心撞坏了空调外壳。")
+        answered = self.upload_picture(conversation, **payload)
+        self.assertEqual(answered["state"], "PROPOSING")
+        self.assertEqual(answered["session"]["inquiry_count"], 0)
+        self.assertEqual(self.upload_picture(conversation, **payload), answered)
+        self.app.vision.analyze.assert_called_once()
+        self.assertEqual(self.quote(ticket, "ESTIMATED")["payer"], "RESIDENT")
+        audit = self.db.audit(ticket["id"], self.admin)
+        self.assertEqual(len(audit["evidence"]), 1)
+        self.assertEqual([q["status"] for q in audit["quotes"]], ["SUPERSEDED", "PENDING_CONFIRMATION"])
+
+    def test_photo_review_keeps_original_quote_if_terms_unchanged(self):
+        ticket, conversation = self.case("空调不制冷", dispatch=False)
+        old = self.quote(ticket, "ESTIMATED")
+        self.app.vision = Mock()
+        self.app.vision.analyze.return_value = {
+            "status": "ANALYZED", "device_type": "air_conditioner", "description": "空调外观完整。",
+            "image_quality": "CLEAR", "observations": ["外壳完整"], "visible_damage": False,
+        }
+        self.upload_picture(conversation)
+        new = self.quote(ticket, "ESTIMATED")
+        self.assertEqual((new["quote_id"], new["status"]), (old["quote_id"], "PENDING_CONFIRMATION"))
+        self.accept_quote(ticket, "ESTIMATED")
+
+    def test_unrelated_or_hypothetical_damage_is_not_an_admission(self):
+        ticket, conversation = self.case("空调不制冷", dispatch=False)
+        self.app.vision = Mock()
+        self.app.vision.analyze.return_value = self.damage_photo()
+        result = self.upload_picture(conversation, note="我撞坏了杯子。空调外壳的裂纹见图。")
+        result = self.chat("我不确定是不是我撞坏的。", conversation=result)
+        self.assertEqual(result["session"]["missing_information"], ["damage_history"])
+        self.assertEqual(self.quote(ticket, "ESTIMATED")["status"], "EVIDENCE_REVIEW")
+        result = self.chat("我想起来了，是我碰裂的。", conversation=result)
+        self.assertEqual(result["state"], "PROPOSING")
+        self.assertEqual(self.quote(ticket, "ESTIMATED")["payer"], "RESIDENT")
+
+    def test_unknown_damage_history_uses_five_questions_then_hands_over(self):
+        ticket, conversation = self.case("空调不制冷", dispatch=False)
+        self.app.vision = Mock()
+        self.app.vision.analyze.return_value = self.damage_photo()
+        result = self.upload_picture(conversation)
+        for number in range(1, 6):
+            self.assertEqual((result["state"], result["session"]["inquiry_count"]), ("CLARIFYING", number))
+            result = self.chat("我不知道", conversation=result)
+        self.assertEqual((result["state"], result["session"]["inquiry_count"]), ("ESCALATED", 5))
+        self.assertEqual(self.app.snapshot(self.admin)["reviews"][0]["category"], "INQUIRY_LIMIT")
+        self.chat("我撞坏了外壳", conversation=result)
+        self.assertIsNone(self.db.get_ticket(ticket["id"])["assignee"])
+
+    def test_photo_review_can_retry_after_interrupted_processing(self):
+        ticket, conversation = self.case("空调不制冷", dispatch=False)
+        abandoned = self.db.begin_photo_review(ticket["id"])
+        self.restart()
+        with self.assertRaises(ValueError):
+            self.accept_quote(ticket, "ESTIMATED")
+        self.clock += timedelta(minutes=3)
+        self.app.vision = Mock()
+        self.app.vision.analyze.return_value = self.damage_photo()
+        result = self.upload_picture(conversation)
+        with self.assertRaises(ValueError):
+            self.db.finish_photo_upload(ticket["id"], abandoned)
+        self.assertEqual(result["session"]["missing_information"], ["damage_history"])
+
+    def test_request_for_help_with_missing_damage_history_is_a_clarification(self):
+        ticket, conversation = self.case("空调不制冷", dispatch=False)
+        self.app.vision = Mock()
+        self.app.vision.analyze.return_value = self.damage_photo()
+        cautious = Report(device="air_conditioner", symptom="damage", requested_tool="request_human_review",
+                          analysis={"proposed_responsibility": "UNDETERMINED"})
+        with patch.object(self.app.agent, "extract", return_value=cautious):
+            result = self.upload_picture(conversation)
+        self.assertEqual(result["session"]["missing_information"], ["damage_history"])
+        self.assertFalse(self.db.get_ticket(ticket["id"])["human_control"])
+
+    def test_photo_conflict_escalates_without_charging(self):
+        ticket, conversation = self.case("空调不制冷", dispatch=False)
+        self.app.vision = Mock()
+        self.app.vision.analyze.return_value = self.damage_photo()
+        result = self.upload_picture(conversation, note="刚说我撞坏了外壳，但不是我撞的。")
+        self.assertEqual(result["state"], "ESCALATED")
+        self.assertEqual(self.db.get_ticket(ticket["id"])["responsibility"], "UNDETERMINED")
+        with self.assertRaises(ValueError):
+            self.accept_quote(ticket, "ESTIMATED")
 
     def test_photo_description_becomes_a_new_agent_turn_and_remains_available(self):
         description = "壁挂式空调室内机底缘附着多颗水滴。"
@@ -489,7 +634,7 @@ class InquiryAndSelfServiceTests(V2Case):
         second, c2 = self.case("空调不制冷", "105", False)
         result = self.chat("自处理失败", "105", c2)
         self.assertEqual(result["session"]["ticket_id"], second["id"])
-        self.assertEqual(self.db.get_ticket(second["id"])["status"], "COLLECTING")
+        self.assertEqual(self.db.get_ticket(second["id"])["status"], "AWAITING_ESTIMATE_CONFIRMATION")
         self.assertIn("预估总价", result["messages"][-1]["content"])
         self.chat("确认派单", "105", result)
         self.assertEqual(self.db.get_ticket(second["id"])["status"], "PENDING_ACCEPTANCE")
@@ -498,13 +643,184 @@ class InquiryAndSelfServiceTests(V2Case):
         self.restart()
         ticket = self.db.get_ticket(third["id"])
         self.assertEqual((ticket["closure_code"], ticket["completed_at"]), ("SELF_SERVICE_TIMEOUT", None))
+        self.assertEqual(self.quote(ticket, "ESTIMATED")["status"], "SUPERSEDED")
         result = self.chat("空调又不制冷了", "204", old)
         newer = self.db.get_ticket(result["session"]["ticket_id"])
         self.assertNotEqual(newer["id"], third["id"])
         self.assertEqual(newer["related_ticket_id"], third["id"])
 
 
+class ManualFeedbackTests(V2Case):
+    def dispatched(self):
+        ticket, _ = self.case("智能窗帘坏了", dispatch=False)
+        self.review(ticket, "review_dispatch", device="lock", assignee="E")
+        ticket = self.db.get_ticket(ticket["id"])
+        self.act(ticket, "accept")
+        self.act(ticket, "start")
+        return ticket
+
+    def test_field_report_and_attachment_return_to_admin_after_restart(self):
+        ticket = self.dispatched()
+        worker = self.worker(ticket)
+        png = BytesIO()
+        Image.new("RGB", (8, 8)).save(png, "PNG")
+        photo = self.app.upload({"ticket_id": ticket["id"], "image": base64.b64encode(png.getvalue()).decode()}, worker)
+        job = self.get_job(ticket)
+        self.clock += timedelta(minutes=3)
+        result = self.act(ticket, "field_feedback", note="现场复测正常，建议关单", queue_item_id=job["queue_item_id"])
+        self.assertEqual(result["status"], "AWAITING_ADMIN_CONFIRMATION")
+        self.assertIsNone(result["closed_at"])
+        self.assertFalse(self.queue("E"))
+        with self.db.connection() as conn:
+            self.assertEqual(conn.execute("SELECT accumulated_work_seconds FROM technician_queue WHERE queue_item_id=?",
+                                          (job["queue_item_id"],)).fetchone()[0], 180)
+        with self.assertRaises(ValueError):
+            self.act(ticket, "field_feedback", note="重复反馈")
+        with self.assertRaises(ValueError):
+            self.act(ticket, "cancel", self.resident())
+        self.restart()
+        row, = self.app.snapshot(self.admin)["reviews"]
+        feedback = json.loads(row["evidence_json"])["technician_feedback"]
+        self.assertEqual(row["status"], "PENDING")
+        self.assertEqual(feedback["attachment_ids"], [photo["attachment_id"]])
+        with self.assertRaises(ValueError):
+            self.review(ticket, "review_close", feedback_id="stale")
+        self.review(ticket, "review_close", note="已核验现场结果", feedback_id=feedback["message_id"])
+        closed = self.db.get_ticket(ticket["id"])
+        self.assertEqual((closed["status"], closed["closure_code"], closed["human_control"]), ("RESOLVED", "ADMIN_CONFIRMED", 0))
+        audit = self.db.audit(ticket["id"], self.admin)
+        filed = json.loads((self.db.audit_root / ticket["id"] / "conversation.json").read_text())
+        self.assertEqual(filed, audit["conversation"])
+        self.assertEqual([m["role"] for m in filed[-2:]], ["technician", "admin"])
+        self.assertEqual(filed[-2]["attachments"][0]["attachment_id"], photo["attachment_id"])
+
+    def test_paid_repair_is_confirmed_then_admin_accepts_work(self):
+        ticket = self.dispatched()
+        result = self.diagnose(ticket, fault_type="lock_jammed")
+        self.assertFalse(self.db.audit(ticket["id"], self.admin)["quotes"])
+        self.assertEqual(result["status"], "AWAITING_ADMIN_CONFIRMATION")
+        self.review(ticket, "review_responsibility", responsibility="RESIDENT")
+        with self.assertRaises(ValueError):
+            self.act(ticket, "start")
+        self.accept_quote(ticket, "ACTUAL")
+        self.act(ticket, "start")
+        result = self.act(ticket, "resolve", note="调整锁舌并复测通过")
+        self.assertEqual(result["status"], "AWAITING_ADMIN_CONFIRMATION")
+        self.assertEqual(self.quote(ticket, "ACTUAL")["status"], "CONFIRMED")
+        self.assertIsNone(result["closed_at"])
+        self.assertIsNotNone(result["completed_at"])
+        self.review(ticket, "review_close")
+        self.assertEqual(self.quote(ticket, "ACTUAL")["status"], "CONFIRMED")
+
+    def test_admin_can_request_another_visit_without_counting_a_return(self):
+        ticket = self.dispatched()
+        self.act(ticket, "field_feedback", note="需要复查现场")
+        self.review(ticket, "review_dispatch", device="lock", assignee="F", note="请复查门锁并反馈")
+        reassigned = self.db.get_ticket(ticket["id"])
+        self.assertEqual((reassigned["assignee"], reassigned["return_count"]), ("F", 0))
+        with self.assertRaises(AccessDenied):
+            self.act(reassigned, "field_feedback", self.worker(ticket), note="旧师傅提交")
+        self.act(reassigned, "accept")
+        result = self.act(reassigned, "field_feedback", note="已排除门锁问题")
+        self.assertEqual(result["status"], "AWAITING_ADMIN_CONFIRMATION")
+        self.assertEqual(len(self.app.snapshot(self.admin)["reviews"]), 1)
+        self.assertEqual(len([e for e in self.db.audit(ticket["id"], self.admin)["events"]
+                              if e["kind"] == "technician_feedback"]), 2)
+
+    def test_admin_can_receive_historical_worker_completion_once(self):
+        ticket = self.dispatched()
+        self.diagnose(ticket, fault_type="lock_jammed")
+        self.review(ticket, "review_responsibility", responsibility="PROPERTY")
+        self.act(ticket, "start")
+        # Model the pre-upgrade resolve operation with its original timestamp and audit event.
+        with self.db.connection(write=True) as conn:
+            tid = ticket["id"]
+            job, person = self.db.job_person(conn, tid)
+            person.finish_job(job, self.clock)
+            scheduling.save_job(conn, job, self.clock)
+            conn.execute("UPDATE tickets SET closed_at=?,completed_at=?,repair_content=?,human_control=0 WHERE id=?",
+                         (self.clock.isoformat(), self.clock.isoformat(), "锁舌复测正常", tid))
+            self.db.transition(conn, self.db.ticket(conn, tid), "RESOLVED", "resolve", self.worker(ticket).id, "锁舌复测正常")
+        self.clock += timedelta(days=1)
+        row = self.review(ticket, "review_receive_result")
+        feedback = json.loads(row["evidence_json"])["technician_feedback"]
+        self.assertEqual(feedback["note"], "锁舌复测正常")
+        self.assertEqual(feedback["reported_at"], self.db.get_ticket(ticket["id"])["completed_at"])
+        self.assertEqual(self.db.get_ticket(ticket["id"])["status"], "AWAITING_ADMIN_CONFIRMATION")
+        self.review(ticket, "review_close")
+        with self.assertRaises(ValueError):
+            self.review(ticket, "review_receive_result")
+
+    def test_ordinary_dispatch_has_no_manual_feedback_and_safety_requires_clearance(self):
+        auto = self.ac()
+        self.act(auto, "accept")
+        with self.assertRaises(ValueError):
+            self.act(auto, "field_feedback", note="试图跳过诊断")
+        with self.assertRaises(AccessDenied):
+            self.act(auto, "field_feedback", self.resident(), note="无权限")
+        ticket = self.dispatched()
+        self.act(ticket, "field_feedback", note="现场冒烟，请管理员处理")
+        with self.assertRaises(ValueError):
+            self.review(ticket, "review_close")
+        self.review(ticket, "review_close", safety_confirmed=True)
+
+
 class BillingEvidenceIncidentsTests(V2Case):
+    def test_older_free_estimate_waits_for_consent_without_changing_dispatched_tickets(self):
+        pending, _ = self.case("水管漏水", dispatch=False)
+        dispatched = self.ac("103")
+        with self.db.connection(write=True) as conn:
+            conn.execute("DELETE FROM schema_migrations WHERE version=3")
+            conn.execute("UPDATE quotes SET status='NOT_REQUIRED'")
+            conn.execute("UPDATE tickets SET status='COLLECTING',authorized=1 WHERE id=?", (pending["id"],))
+        self.restart()
+        self.assertEqual(self.db.get_ticket(pending["id"])["status"], "AWAITING_ESTIMATE_CONFIRMATION")
+        self.assertFalse(self.db.get_ticket(pending["id"])["authorized"])
+        self.assertEqual(self.quote(pending, "ESTIMATED")["status"], "PENDING_CONFIRMATION")
+        self.assertEqual(self.db.get_ticket(dispatched["id"])["assignee"], dispatched["assignee"])
+        self.assertEqual(self.quote(dispatched, "ESTIMATED")["status"], "NOT_REQUIRED")
+        self.assertEqual(self.accept_quote(pending, "ESTIMATED")["status"], "PENDING_ACCEPTANCE")
+
+    def test_predispatch_quote_requires_consent_and_discloses_the_basis_for_each_payer(self):
+        cases = [
+            ("102", "水管漏水", "PROPERTY", "正常使用", 0),
+            ("103", "空调不制冷", "WARRANTY", "保修有效", 0),
+            ("104", "我撞坏了空调外壳", "RESIDENT", "本人造成损坏", 23000),
+        ]
+        for unit, message, payer, basis, payable in cases:
+            with self.subTest(payer=payer):
+                ticket, conversation = self.case(message, unit, dispatch=False)
+                self.assertIsNone(ticket["assignee"])
+                self.assertFalse(ticket["authorized"])
+                self.assertIn(basis, conversation["messages"][-1]["content"])
+                visible, = self.app.snapshot(self.resident(unit))["tickets"]
+                quote, = visible["quotes"]
+                self.assertEqual((quote["payer"], quote["status"], quote["resident_payable_cents"]),
+                                 (payer, "PENDING_CONFIRMATION", payable))
+                self.assertIn(basis, quote["responsibility_basis"])
+                with self.assertRaises(ValueError):
+                    self.accept_quote(ticket, "ESTIMATED", version=quote["version"] + 1)
+                booked = self.accept_quote(ticket, "ESTIMATED")
+                self.assertEqual(booked["status"], "PENDING_ACCEPTANCE")
+                events = self.db.audit(ticket["id"], self.admin)["events"]
+                confirmation = next(row["detail"] for row in events if row["kind"] == "quote_confirm")
+                self.assertEqual(confirmation["assessment_id"], quote["assessment_id"])
+                self.assertEqual(confirmation["payer"], payer)
+
+    def test_free_quote_dispute_and_uncertain_responsibility_go_to_admin(self):
+        ticket, conversation = self.case("水管漏水", dispatch=False)
+        result = self.chat("我对费用责任有异议", conversation=conversation)
+        self.assertEqual(result["state"], "ESCALATED")
+        self.assertEqual(self.quote(ticket, "ESTIMATED")["status"], "DISPUTED")
+        with self.assertRaisesRegex(ValueError, "由住户确认后派单"):
+            self.review(ticket, "review_dispatch", device="plumbing")
+        with patch.object(self.app.agent, "extract", return_value=Report(device="air_conditioner", symptom="damage")):
+            uncertain, _ = self.case("空调外壳出现裂纹", "104", dispatch=False)
+        result = self.app.snapshot(self.admin)
+        self.assertEqual({row["category"] for row in result["reviews"]}, {"QUOTE_DISPUTE", "RESPONSIBILITY"})
+        self.assertIsNone(uncertain["assignee"])
+        self.assertIsNone(self.db.get_estimate(uncertain["id"]))
+
     def test_repair_price_catalog_is_current_and_only_in_admin_snapshot(self):
         with self.db.connection(write=True) as conn:
             conn.execute(
@@ -536,7 +852,10 @@ class BillingEvidenceIncidentsTests(V2Case):
         self.assertEqual(estimate["total_amount_cents"], sum(prices.values()))
         self.assertIn("MANUAL_REVIEW", estimate["price_rule_ids"])
         self.review(initial, "review_release")
-        self.chat("确认派单", conversation=escalated)
+        result = self.chat("确认派单", conversation=escalated)
+        self.assertIn("已核查", result["messages"][-1]["content"])
+        self.assertIsNone(self.db.get_ticket(initial["id"])["assignee"])
+        self.accept_quote(initial, "ESTIMATED")
         ticket = self.db.get_ticket(initial["id"])
         self.assertEqual(ticket["status"], "PENDING_ACCEPTANCE")
         self.assertEqual(self.quote(ticket, "ESTIMATED")["quote_id"], estimate["quote_id"])
@@ -614,7 +933,9 @@ class BillingEvidenceIncidentsTests(V2Case):
         self.act(unknown, "accept")
         self.act(unknown, "start")
         result = self.diagnose(unknown, fault_type="lock_jammed")
-        self.assertEqual((result["status"], result["responsibility"]), ("ACCEPTED", "PROPERTY"))
+        self.assertEqual((result["status"], result["responsibility"]), ("AWAITING_ADMIN_CONFIRMATION", "PROPERTY"))
+        self.review(result, "review_close", note="现场核对完成，无需维修")
+        self.assertEqual(self.db.get_ticket(unknown["id"])["status"], "RESOLVED")
 
     def test_manual_diagnosis_fee_requires_its_own_authorization(self):
         ticket, _ = self.case("窗帘坏了", "201", False)
@@ -630,7 +951,8 @@ class BillingEvidenceIncidentsTests(V2Case):
         self.act(booked, "accept")
         self.act(booked, "start")
         diagnosed = self.diagnose(booked, fault_type="lock_jammed")
-        self.assertEqual((diagnosed["status"], diagnosed["responsibility"]), ("ACCEPTED", "PROPERTY"))
+        self.assertEqual((diagnosed["status"], diagnosed["responsibility"]), ("AWAITING_ADMIN_CONFIRMATION", "PROPERTY"))
+        self.review(diagnosed, "review_responsibility", responsibility="PROPERTY")
         self.assertEqual(self.quote(ticket, "ACTUAL")["purpose"], "REPAIR")
 
     def test_admin_resolves_estimate_dispute_with_explicit_handback(self):
@@ -702,8 +1024,9 @@ class BillingEvidenceIncidentsTests(V2Case):
             },
             self.resident(),
         )
-        self.assertEqual(result["state"], "ESCALATED")
-        self.assertEqual(self.db.get_ticket(t["id"])["responsibility"], "UNDETERMINED")
+        self.assertEqual(result["state"], "CLARIFYING")
+        self.assertEqual(result["session"]["missing_information"], ["damage_history"])
+        self.assertIsNone(self.db.get_ticket(t["id"])["assignee"])
         self.assertEqual(self.db.audit(t["id"], self.admin)["quotes"], [])
 
     def test_group_window_dedup_scope_and_dismissal(self):
@@ -727,7 +1050,7 @@ class BillingEvidenceIncidentsTests(V2Case):
         )
         self.assertTrue(
             all(
-                t["status"] == "COLLECTING"
+                t["status"] == "AWAITING_ESTIMATE_CONFIRMATION"
                 for t in self.app.snapshot(self.admin)["tickets"]
                 if t["id"] in {r["id"] for r in incident["reports"]}
             )

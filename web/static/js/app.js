@@ -1,7 +1,7 @@
 import { bindV2, photoURL, uploadPhoto } from "./v2.js";
 import { originalReport, $, icon, esc, roles, state, loginURL, toast, api, fault, time } from "./core.js";
 
-import { residentPage, residentAside, residentTicket } from "./resident.js";
+import { residentPage, residentAside, residentQuote, residentTicket } from "./resident.js";
 import { technicianPage } from "./technician.js";
 import { adminPage, ticketTable, exportCSV } from "./admin.js";
 
@@ -34,6 +34,7 @@ async function refresh(render = true) {
     if (render && changed && !$("#action-dialog").open) {
       if (state.role === "resident" && document.activeElement?.id === "message") {
         $(".resident-aside").outerHTML = residentAside();
+        $(".resident-quote").innerHTML = residentQuote();
         bindResidentTickets();
         bindV2(openDialog,perform,refresh,shell);
       } else if (!["TEXTAREA", "INPUT", "SELECT"].includes(document.activeElement?.tagName)) shell();
@@ -99,16 +100,20 @@ async function perform(data, button) {
   try {
     const result = await api("/api/action", data);
     $("#action-dialog").close();
-    if (data.action === "note" || data.action === "resolve") delete state.notes[data.ticket_id];
+    if (["note","resolve","field_feedback","diagnose"].includes(data.action)) delete state.notes[data.ticket_id];
     if (state.role === "technician" && state.workFilter !== "all") {
-      const follow = {ON_HOLD: "suspended", RESOLVED: "history", AWAITING_ACTUAL_CONFIRMATION: "waiting"};
-      if (["hold", "resume", "resolve", "diagnose"].includes(data.action)) {
+      const follow = {AWAITING_ADMIN_CONFIRMATION:"waiting", ON_HOLD: "suspended", RESOLVED: "history", AWAITING_ACTUAL_CONFIRMATION: "waiting"};
+      if (["hold", "resume", "resolve", "diagnose", "field_feedback"].includes(data.action)) {
         state.workFilter = follow[result.status] || "active";
         state.workTicket = data.ticket_id;
       }
     }
     await refresh(false); shell();
-    toast(({hold:"已挂起工单", resume:"已恢复处理", review_close:"已关单", review_dispatch:"已派单", accept:"已接单，请及时安排上门", start:"已开始维修", resolve:"维修已完成，记录已保存", return:({AWAITING_REVIEW:"工单已退回，已转交管理员",RETURN_REVIEWING:"工单已退回，正在复判",
+    if (data.action === "review_receive_result") {
+      reviewDialog(data.review_id);
+      return;
+    }
+    toast(({quote_dispute:"异议已提交管理员", quote_confirm:({PENDING_ACCEPTANCE:"费用归属和报价已确认，已派单",AWAITING_REVIEW:"已确认报价，等待管理员协调"})[result.status] || "费用归属和报价已确认", hold:"已挂起工单", resume:"已恢复处理", review_close:"已关单", review_dispatch:"已派单", accept:"已接单，请及时安排上门", start:"已开始维修", field_feedback:"现场反馈已送交管理员", resolve:result.status==="AWAITING_ADMIN_CONFIRMATION"?"完工结果已送交管理员":"维修已完成，记录已保存", return:({AWAITING_REVIEW:"工单已退回，已转交管理员",RETURN_REVIEWING:"工单已退回，正在复判",
       AWAITING_ESTIMATE_CONFIRMATION:"已退回，等待住户确认预估报价",AWAITING_ACTUAL_CONFIRMATION:"已退回，等待住户确认实际报价",
       PENDING_ACCEPTANCE:"已根据退单反馈重新派单",INCIDENT_PENDING:"已退回，等待群体事件处理"})[result.status] || "退单已记录", cancel:"已保存结单记录", note:"维修记录已保存"})[data.action] || "操作已保存");
   } catch (error) { toast(error.message); if (button) button.disabled = false; }
@@ -154,14 +159,25 @@ function reviewDialog(id) {
   const review = state.data.reviews.find(r => r.id === id);
   const context = JSON.parse(review.evidence_json || "{}");
   const ticket = state.data.tickets.find(t => t.id === review.ticket_id);
+  const feedback = ticket?.status === "AWAITING_ADMIN_CONFIRMATION" ? context.technician_feedback : null;
+  const diagnosis = feedback?.kind === "DIAGNOSIS" ? ticket.diagnosis : null;
+  const feedbackMessage = feedback && ticket.conversation.find(m => m.message_id === feedback.message_id);
+  const feedbackPanel = feedback ? `<section class="v2-section"><h3>维修人员现场反馈</h3>
+    <p>${esc(ticket.technician_name || feedback.technician_id)} · ${time(feedback.reported_at || feedbackMessage?.created_at || review.updated_at)}</p>
+    <p>${esc(feedback.note)}</p>
+    ${diagnosis ? `<p>现场原因 · ${esc(diagnosis.cause)}</p><p>建议方案 · ${esc(diagnosis.plan)}</p>
+      <p>预计维修 ${Number(diagnosis.minutes)} 分钟（模拟） · 师傅建议责任 ${esc(({PROPERTY:"物业承担",RESIDENT:"住户承担",WARRANTY:"保修",UNDETERMINED:"待核实"})[diagnosis.suggested_responsibility] || "未填写")}</p>
+      <p>建议报价（模拟） · ${Object.entries(reviewPriceFields).map(([key,label]) => label+" ¥"+toYuan(diagnosis.line_items[key])).join(" · ")}</p>` : ""}
+    ${(feedback.attachment_ids || []).map((aid,i) => `<a href="${photoURL(ticket.id,aid)}" target="_blank" rel="noopener">现场图片 ${i+1}</a>`).join(" ")}
+    </section>` : "";
   const diagnosisFee = ticket?.quotes.find(q => q.purpose==="DIAGNOSIS" && q.status==="CONFIRMED")?.resident_payable_cents || 0;
-  const canContinue = ticket?.return_count && ticket.diagnosis &&
+  const canContinue = !feedback && ticket?.return_count && ticket.diagnosis &&
     ticket.quotes.some(q => q.quote_type==="ACTUAL" && ["CONFIRMED","NOT_REQUIRED"].includes(q.status));
   const returns = state.data.events.filter(e => review.ticket_id && e.ticket_id === review.ticket_id && ["return", "reject"].includes(e.detail.action));
   const history = returns.map(e => `<li>${time(e.created_at)} · ${esc(e.detail.technician_id || "")}
     · ${esc(state.data.return_reasons[e.detail.return_reason] || "历史退单")} · ${esc(e.detail.note || "")}
     ${(e.detail.attachments || []).map(a => `<a href="${photoURL(e.ticket_id,a.attachment_id)}" target="_blank" rel="noopener">查看现场图片</a>`).join(" ")}</li>`).join("");
-  openDialog(`<h2>处理人工复核</h2><p>人工诊断默认免费。填写诊断费后需住户先确认。正式维修使用独立实际报价。</p>${originalReport(review)}${review.ticket_id ? `<div class="v2-section"><p>自动问询 ${Number(context.inquiry_count || 0)} 轮 · ${esc(review.ticket_id)}</p>
+  openDialog(`<h2>处理人工复核</h2>${feedbackPanel}<p>人工诊断默认免费。填写诊断费后需住户先确认。正式维修使用独立实际报价。</p>${originalReport(review)}${review.ticket_id ? `<div class="v2-section"><p>自动问询 ${Number(context.inquiry_count || 0)} 轮 · ${esc(review.ticket_id)}</p>
     ${context.summary ? `<p>取证摘要 · ${esc(context.summary)}</p>` : ""}
     ${context.missing_information?.length ? `<p>待核实 · ${esc(context.missing_information.join("、"))}</p>` : ""}
     <button class="text-button" data-audit="${esc(review.ticket_id)}">查看工单证据与版本</button></div>` : ""}${history ? `<h3>维修工退回记录</h3><ol>${history}</ol>` : ""}<form id="review-form">
@@ -183,12 +199,13 @@ function reviewDialog(id) {
       <p class="subtle">填好三项后选择「处理责任与报价」。三项留空时沿用当前报价流程。</p>
     </fieldset>
     <label>核实责任<select id="review-payer"><option value="">请选择</option><option value="PROPERTY">物业承担</option><option value="RESIDENT">住户承担</option><option value="WARRANTY">保修免费</option></select></label>
-    ${review.urgent ? '<label><input type="checkbox" id="safety-cleared"> 已核实现场安全，可交回自动流程</label>' : ""}
+    ${review.urgent ? '<label><input type="checkbox" id="safety-cleared"> 已核实现场安全，确认风险已排除</label>' : ""}
     <label for="review-note">处理说明</label><textarea id="review-note" required maxlength="2000"></textarea>
-    <div class="dialog-actions"><button type="button" class="button secondary" data-close>返回</button><button class="button secondary" value="review_close">关单</button><button class="button primary" value="review_dispatch">安排诊断</button>
+    <p class="subtle">处理责任与报价时，这段说明会作为判定依据随报价向住户展示。</p>
+    <div class="dialog-actions"><button type="button" class="button secondary" data-close>返回</button><button class="button secondary" value="review_close">${feedback ? "确认结果并关单" : "关单"}</button><button class="button primary" value="review_dispatch">安排诊断</button>
     ${canContinue ? '<button class="button secondary" value="review_continue_repair">沿用已确认方案并改派</button>' : ""}</div><div class="v2-actions">
     <button class="button secondary compact" value="review_message">回复住户</button><button class="button secondary compact" value="review_correct">更正故障</button>
-    <button class="button secondary compact" value="review_responsibility">处理责任与报价</button><button class="button secondary compact" value="review_release">交回自动流程</button></div></form>`);
+    <button class="button secondary compact" value="review_responsibility" ${feedback && !diagnosis ? "disabled" : ""}>处理责任与报价</button>${feedback ? "" : '<button class="button secondary compact" value="review_release">交回自动流程</button>'}</div></form>`);
   function listWorkers() {
     const excluded = new Set(returns.map(e => e.detail.technician_id));
     const people = state.data.technicians.filter(t => !excluded.has(t.id) && t.skills?.[$("#review-device").value]);
@@ -212,7 +229,7 @@ function reviewDialog(id) {
       repairLineItems = Object.fromEntries(values.map(([key,value]) => [key,toCents(value)]));
     }
     perform({
-      action:continueRepair?"review_dispatch":action, continue_repair:continueRepair, review_id:id,
+      action:continueRepair?"review_dispatch":action, continue_repair:continueRepair, review_id:id, feedback_id:feedback?.message_id,
       device:$("#review-device").value, unit_id:$("#review-unit").value, assignee:$("#review-assignee").value,
       diagnosis_fee_cents:continueRepair?0:toCents($("#diagnosis-fee").value),
       fault_type:$("#review-fault").value, responsibility:$("#review-payer").value,
@@ -239,7 +256,7 @@ function actionDialog(action, ticketId) {
     const note = state.notes[ticketId] ?? ticket.repair_content ?? "";
     if (!note.trim()) { toast("请先填写维修内容和处理结果"); $("#repair-note")?.focus(); return; }
   }
-  const title = {cancel:"结束本次报修", resolve:"确认完成维修"}[action];
+  const title = {cancel:"结束本次报修", resolve:ticket.manual_dispatch && ticket.human_control ? "提交完工结果给管理员" : "确认完成维修"}[action];
   const local = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 19);
   openDialog(`<div class="dialog-heading"><h2>${title}</h2><button class="icon-button" data-close aria-label="关闭弹窗">${icon("close")}</button></div><p class="dialog-description">${action === "cancel" ? "结束后将停止本次维修安排。如再次需要服务，可以新建报修。" : "确认维修已完成，保存维修内容和实际完成时间。"}</p><form id="action-form">${action === "resolve" ? `<div class="dialog-note">${esc(state.notes[ticketId] ?? ticket.repair_content)}</div><label for="completed-at">实际完成时间（北京时间）</label><input id="completed-at" type="datetime-local" step="1" required value="${local}" max="${local}">` : `<label for="action-note">结束原因（选填）</label><textarea id="action-note" rows="4" maxlength="2000" placeholder="例如：问题已自行解决"></textarea>`}<div class="dialog-actions"><button type="button" class="button secondary" id="dialog-back">暂不操作</button><button class="button ${action === "resolve" ? "primary" : "danger"}">${title}</button></div></form>`);
   $("#dialog-back").onclick = () => $("#action-dialog").close();
@@ -247,7 +264,10 @@ function actionDialog(action, ticketId) {
     event.preventDefault();
     const data = {ticket_id: ticketId, action, 
       note: action === "resolve" ? (state.notes[ticketId] ?? ticket.repair_content ?? "") : $("#action-note").value};
-    if (action === "resolve") data.completed_at = new Date($("#completed-at").value + "+08:00").toISOString();
+    if (action === "resolve") {
+      data.completed_at = new Date($("#completed-at").value + "+08:00").toISOString();
+      data.queue_item_id = ticket.queue.queue_item_id;
+    }
     perform(data, $("#action-form button[type=submit]") || $("#action-form .dialog-actions button:last-child"));
   };
 }
@@ -321,6 +341,8 @@ function bind() {
     if (matchMedia("(max-width: 760px)").matches) $("#work-detail")?.scrollIntoView({block: "start"});
   });
   $("#repair-note")?.addEventListener("input", event => state.notes[event.target.dataset.ticket] = event.target.value);
+  document.querySelectorAll("[data-receive-result]").forEach(button => button.onclick = () =>
+    perform({action:"review_receive_result", review_id:button.dataset.receiveResult, note:"接收历史完工结果"}, button));
   document.querySelectorAll("[data-review]").forEach(button => button.onclick = () => reviewDialog(button.dataset.review));
   document.querySelectorAll("[data-action]").forEach(button => button.onclick = () => {
     const {action, id} = button.dataset;

@@ -42,7 +42,7 @@ class Report:
             raise ValueError("责任建议无效")
         if value.get("recommended_action") not in {None, "QUESTION", "SELF_SERVICE", "DISPATCH", "HUMAN", "SAFETY"}:
             raise ValueError("流程建议无效")
-        if value.get("clarification_field") not in {None, "device", "symptom", "scope", "device_id"}:
+        if value.get("clarification_field") not in {None, "device", "symptom", "scope", "device_id", "damage_history"}:
             raise ValueError("追问信息类型无效")
         if value.get("self_check_outcome") not in {None, "UNTRIED", "STILL_BROKEN", "RESTORED"}:
             raise ValueError("自处理结果无效")
@@ -86,3 +86,4 @@ class Session:
     asked_questions: list[str] = field(default_factory=list)
     escalation_reason: str | None = None
     last_question: str | None = None
+    shown_estimate_id: str | None = None

@@ -14,6 +14,7 @@ INSTRUCTIONS = """你是长租公寓报修信息提取助手。每轮选择一�
 在 self_check_outcome 中记录当前故障的自查结果：住户说已尝试安全自查但仍有故障时返回 STILL_BROKEN，明确恢复返回 RESTORED，未尝试或不清楚使用 UNTRIED 或 null。
 detail 优先概括住户最新提供的有效信息。已填写具体 symptom 时，把支持该分类的一段住户原话或图片观察原句放入 symptom_evidence。只有「坏了」、猜测和明确否定的现象不能作为证据。住户回答「不知道」「没看清」时，保留仍缺的信息，不要据此作新的确定分类。询问价格或后续步骤不改变已有故障分类。信息充分时不要追问。区分住户陈述、图片可观察事实和推测。
 photo_evidence 是系统从报修图片生成的可见描述，current_photo 是本轮新图。图片描述与观察不是住户陈述。最新一轮是图片时，结合可辨认的设备和可见现象重新判断。观察中明确写到水从空调室内机底缘滴落时，按 leak 记录可见症状以安排诊断，根因留空。只有地面水迹或来源不明时，继续确认水是从哪里出现的。若图片已经回答此前的问题，不要重复追问。照片无法证明设备内部故障、运行状态或费用责任。
+看见外壳破损时先判断本次可报价的部位。照片没有交代损坏经过时，以 record_report、clarification_field=damage_history 追问经过，从 questions.damage_history 选择最有区分力且未问过的问题；如果住户明确承认自己撞坏同一设备，图片也显示该处破损，按 damage（龙头为 tap_damage）提取并评估这项损坏的责任。原先不制冷等运行问题仍可留待现场诊断。两种现象的因果关系未知是诊断限制，不构成证据冲突。只有关于同一事实的陈述互相排斥才填写 conflicting_evidence。
 遇到新责任证据重新评估；不得依据图片单独认定责任，也不编造设备、原因、保修、价格或确认。
 安全排查不得要求拆机、接触带电部件或自行处理危险。区分单台设备、整户中断和公共故障。无法可靠处理时及时升级。
 按工具枚举原样填写影响范围、故障编号、责任建议和下一步行动。用 analysis 返回证据编号、冲突、候选问题、责任及下一步建议；模型建议不代表授权，业务状态和计数由后端核验。"""
@@ -51,7 +52,7 @@ REPORT_SCHEMA["properties"]["analysis"] = {
 }
 for key, choices in {
     "fault_type": [*FAULT_TYPES],
-    "clarification_field": ["device", "symptom", "scope", "device_id"],
+    "clarification_field": ["device", "symptom", "scope", "device_id", "damage_history"],
     "self_check_outcome": ["UNTRIED", "STILL_BROKEN", "RESTORED"],
     "incident_scope": ["DEVICE","UNIT","PUBLIC"],
     "proposed_responsibility": ["PROPERTY","RESIDENT","WARRANTY","UNDETERMINED"],

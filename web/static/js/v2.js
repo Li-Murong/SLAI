@@ -1,7 +1,7 @@
 import { $, api, esc, eventLabel, state, time, toast } from "./core.js";
 
 const responsibilities = {PROPERTY:"物业承担",RESIDENT:"住户承担",WARRANTY:"保修免费",UNDETERMINED:"待认定"};
-const quoteStatuses = {PENDING_CONFIRMATION:"待确认",CONFIRMED:"已确认",DISPUTED:"有异议",SUPERSEDED:"已失效",NOT_REQUIRED:"无需付费确认"};
+const quoteStatuses = {EVIDENCE_REVIEW:"正在复核图片及费用责任，已暂停确认",PENDING_CONFIRMATION:"待确认",CONFIRMED:"已确认",DISPUTED:"有异议",SUPERSEDED:"已失效",NOT_REQUIRED:"无需付费确认"};
 const labels = {visit_fee_cents:"上门费",labor_fee_cents:"人工费",parts_fee_cents:"配件费"};
 const jobs = {DIAGNOSIS:"现场诊断",REPAIR:"正式维修"};
 const jobStates = {QUEUED:"排队中",RUNNING:"执行中",WAITING_CONFIRMATION:"待费用确认",SUSPENDED:"已挂起"};
@@ -25,17 +25,27 @@ function ticketEvidence(ticket) {
     ${e.analysis.limitations ? `<small>${esc(e.analysis.limitations)}</small>` : ""}</figcaption></figure>`).join("")}</div></details>` : "";
 }
 
-function quoteCards(ticket) {
-  const estimated = ticket.quotes?.find(q => q.quote_type==="ESTIMATED");
-  const actual = ticket.quotes?.find(q => q.quote_type==="ACTUAL");
-  return [estimated,actual].filter(Boolean).map(q => `<div class="v2-section quote-card"><strong>${q.purpose==="DIAGNOSIS" ? "现场诊断费" : q.quote_type==="ESTIMATED" ? "派单前预估报价" : "现场实际报价"} · ${esc(quoteStatuses[q.status])} · v${q.version}</strong>
-    <p>${esc(responsibilities[q.payer])} · 模拟总价 ${yuan(q.total_amount_cents)} · 住户应付 ${yuan(q.resident_payable_cents)}</p>
-    <small>${Object.entries(q.line_items).map(([k,v]) => `${labels[k]} ${yuan(v)}`).join(" · ")}</small>
-    ${q===actual && estimated ? `<p>预估住户应付 ${yuan(estimated.resident_payable_cents)} · 实际 ${yuan(actual.resident_payable_cents)}${actual.payer!==estimated.payer ? ` · 责任调整为${esc(responsibilities[actual.payer])}` : ""}</p>` : ""}
-    ${state.role==="resident" && q.status==="PENDING_CONFIRMATION" && ["AWAITING_ESTIMATE_CONFIRMATION","AWAITING_ACTUAL_CONFIRMATION"].includes(ticket.status) ? `<div class="v2-actions"><button class="button primary compact" data-quote="quote_confirm" data-id="${esc(ticket.id)}" data-quote-id="${esc(q.quote_id)}" data-version="${q.version}" data-payable="${q.resident_payable_cents}">${q.quote_type==="ESTIMATED"?"确认报价并授权诊断":"确认实际报价"}</button><button class="button secondary compact" data-quote="quote_dispute" data-id="${esc(ticket.id)}" data-quote-id="${esc(q.quote_id)}" data-version="${q.version}" data-payable="${q.resident_payable_cents}">提出异议</button></div>` : ""}</div>`).join("");
+function pendingResidentQuote(ticket) {
+  if (ticket.human_control && !ticket.manual_dispatch) return null;
+  const phase = {SELF_SERVICE: "ESTIMATED", AWAITING_ESTIMATE_CONFIRMATION: "ESTIMATED",
+    AWAITING_ACTUAL_CONFIRMATION: "ACTUAL"}[ticket.status];
+  return ticket.quotes?.find(quote => quote.quote_type === phase && quote.status === "PENDING_CONFIRMATION");
 }
 
-function ticketFacts(ticket) {
+function quoteCards(ticket, {pendingOnly = false, omitPending = false} = {}) {
+  const estimated = ticket.quotes?.find(q => q.quote_type==="ESTIMATED");
+  const actual = ticket.quotes?.find(q => q.quote_type==="ACTUAL");
+  const pending = state.role === "resident" ? pendingResidentQuote(ticket) : null;
+  return [estimated,actual].filter(q => q && (!pendingOnly || q === pending) && (!omitPending || q !== pending)).map(q => `<section class="v2-section quote-card"><strong>${q.purpose==="DIAGNOSIS" ? "现场诊断费" : q.quote_type==="ESTIMATED" ? "派单前预估报价" : "现场实际报价"} · ${esc(quoteStatuses[q.status])} · v${q.version}</strong>
+    <p>费用归属 · <strong>${esc(responsibilities[q.payer])}</strong></p>
+    ${q.responsibility_basis ? `<p>判定依据 · ${esc(q.responsibility_basis)}</p>` : ""}
+    <p>模拟总价 ${yuan(q.total_amount_cents)} · 住户应付 <strong>${yuan(q.resident_payable_cents)}</strong></p>
+    <small>${Object.entries(q.line_items).map(([k,v]) => `${labels[k]} ${yuan(v)}`).join(" · ")}</small>
+    ${q===actual && estimated ? `<p>预估住户应付 ${yuan(estimated.resident_payable_cents)} · 实际 ${yuan(actual.resident_payable_cents)}${actual.payer!==estimated.payer ? ` · 责任调整为${esc(responsibilities[actual.payer])}` : ""}</p>` : ""}
+    ${q === pending ? `<div class="v2-actions"><button class="button primary compact" data-quote="quote_confirm" data-id="${esc(ticket.id)}" data-quote-id="${esc(q.quote_id)}" ${state.sending ? "disabled" : ""}>${q.quote_type==="ESTIMATED"?"同意责任与报价并派单":"确认责任及实际报价"}</button><button class="button secondary compact" data-quote="quote_dispute" data-id="${esc(ticket.id)}" data-quote-id="${esc(q.quote_id)}" ${state.sending ? "disabled" : ""}>提出异议</button></div>` : ""}</section>`).join("");
+}
+
+function ticketFacts(ticket, {omitPendingQuote = false} = {}) {
   const incident = state.data.incidents?.find(i => i.incident_id===ticket.incident_id);
   const communications = (ticket.conversation || []).filter(msg => msg.role==="admin" || !msg.conversation_id && msg.role==="resident");
   return `<div class="v2-section"><strong>费用归属 · ${esc(responsibilities[ticket.responsibility])}</strong>
@@ -49,7 +59,7 @@ function ticketFacts(ticket) {
     ${ticket.diagnosis ? `<p>现场诊断与维修方案 · ${esc(ticket.diagnosis.note)} · ${esc(ticket.diagnosis.plan)}</p>` : ""}
     ${communications.length ? `<details><summary>与管理员沟通</summary>${communications.map(m => `<p>${m.role==="admin"?"管理员":"住户"} · ${time(m.created_at)} · ${esc(m.content)}</p>`).join("")}</details>` : ""}
     ${state.role==="resident" && ticket.human_control ? `<button class="button secondary compact" data-v2-action="message" data-id="${esc(ticket.id)}">补充给管理员</button>` : ""}
-    <button class="text-button" data-audit="${esc(ticket.id)}">查看工单记录</button></div>${quoteCards(ticket)}${ticketEvidence(ticket)}`;
+    <button class="text-button" data-audit="${esc(ticket.id)}">查看工单记录</button></div>${quoteCards(ticket, {omitPending: omitPendingQuote})}${ticketEvidence(ticket)}`;
 }
 
 function queuePanel(person) {
@@ -74,6 +84,7 @@ function incidentsPanel() {
 
 function uploadControls(ticketId) {
   return `<div class="v2-upload"><label>故障图片 <input type="file" accept="image/png,image/jpeg" data-image-upload="${esc(ticketId || "")}"></label>
+    ${state.role === "resident" ? '<label>现场补充说明（选填）<textarea data-photo-note maxlength="2000" placeholder="例如：什么时候发现破损，当时发生了什么？"></textarea></label>' : ""}
     ${state.data.vision_available
       ? '<label><input type="checkbox" data-vision-consent> 同意把本张图片发给 OpenAI 生成描述。请避开无关个人信息。</label>'
       : '<small>当前服务未配置视觉识别，照片会保存在本机。</small>'}
@@ -100,10 +111,17 @@ function bindV2(openDialog,perform,refresh,render) {
   }
   const note = '<label>说明<textarea name="note" maxlength="2000" required></textarea></label>';
   document.querySelectorAll("[data-quote]").forEach(b => b.onclick = () => {
-    const data = {action:b.dataset.quote,ticket_id:b.dataset.id,quote_id:b.dataset.quoteId,
-      version:Number(b.dataset.version),resident_payable_cents:Number(b.dataset.payable)};
-    form(data.action==="quote_confirm" ? `确认模拟报价 ${yuan(data.resident_payable_cents)}` : "提交报价异议",
-      data.action==="quote_confirm" ? "<p>本操作适用于当前报价版本。</p>" : note,
+    const ticket = state.data.tickets.find(t => t.id === b.dataset.id);
+    const quote = ticket?.quotes.find(q => q.quote_id === b.dataset.quoteId);
+    if (!quote) { toast("报价已变化，请刷新核对"); return; }
+    const data = {action:b.dataset.quote,ticket_id:ticket.id,quote_id:quote.quote_id,
+      version:quote.version,resident_payable_cents:quote.resident_payable_cents};
+    const confirmed = data.action === "quote_confirm";
+    form(confirmed ? "确认费用归属及报价" : "提交责任或报价异议",
+      confirmed ? `<p>${esc(responsibilities[quote.payer])} · 住户应付 ${yuan(quote.resident_payable_cents)}（模拟）</p>
+        ${quote.responsibility_basis ? `<p>${esc(quote.responsibility_basis)}</p>` : ""}
+        ${quote.quote_type === "ESTIMATED" ? "<p>提交即同意此版本报价并授权安排上门诊断。</p>" : ""}` :
+        `<p>管理员将核对本工单的费用责任及报价。</p>${note}`,
       (values,button) => perform({...data,note:values.get("note")||""},button));
   });
   document.querySelectorAll("[data-v2-action]").forEach(b => b.onclick = () => {
@@ -112,6 +130,13 @@ function bindV2(openDialog,perform,refresh,render) {
     const payload = {action,...(action.startsWith("incident_") ? {incident_id:id} : {ticket_id:id})};
     const workers = ticket ? state.data.technicians.filter(p => p.skills?.[ticket.device]) : [];
     const selection = `<label>维修人员<select name="assignee"><option value="">按动态队列匹配</option>${workers.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("")}</select></label>`;
+    if (action === "field_feedback") {
+      const fields = `<label>现场情况及处理结果<textarea name="note" required maxlength="2000">${esc(state.notes[ticket.id] ?? ticket.repair_content ?? "")}</textarea></label>
+        <p>提交后本次诊断任务结束，管理员将结合工单内的现场图片决定下一步。</p>`;
+      return form("提交现场反馈给管理员", fields, (values, button) => perform({
+        ...payload, note:values.get("note"), queue_item_id:ticket.queue.queue_item_id,
+      }, button));
+    }
     if (action==="diagnose") {
       const faults = (state.data.fault_catalog || []).filter(f => f.device===ticket.device);
       const price = ticket.price || {};
@@ -121,9 +146,9 @@ function bindV2(openDialog,perform,refresh,render) {
         <label>配件名称<input name="part" maxlength="100"></label><label>配件数量<input name="quantity" type="number" min="1" max="100" value="1"></label>
         ${Object.entries(labels).map(([k,v]) => `<label>${v}（模拟，整数分）<input name="${k}" type="number" value="${price[k]||0}" min="0" max="10000000" required></label>`).join("")}
         <label>预计维修分钟<input name="minutes" type="number" value="${price.estimated_repair_minutes||20}" min="1" max="1440" required></label>`;
-      return form("提交诊断与实际报价",fields,(values,button) => {
+      return form(ticket.manual_dispatch && ticket.human_control ? "提交维修方案给管理员" : "提交诊断与实际报价",fields,(values,button) => {
         const data = Object.fromEntries(values);
-        perform({...payload,...data,minutes:Number(data.minutes),parts:data.part ? [{name:data.part,quantity:Number(data.quantity)}] : [],
+        perform({...payload,...data,queue_item_id:ticket.queue.queue_item_id,minutes:Number(data.minutes),parts:data.part ? [{name:data.part,quantity:Number(data.quantity)}] : [],
           line_items:Object.fromEntries(Object.keys(labels).map(k => [k,Number(data[k])]))},button);
       });
     }
@@ -148,7 +173,7 @@ function bindV2(openDialog,perform,refresh,render) {
       if (consent) consent.disabled = true;
       status.textContent = analyze ? "正在生成图片描述…" : "正在保存图片…";
       try {
-        const result = await uploadPhoto(file,{consent:analyze,ticket_id:input.dataset.imageUpload||undefined,
+        const result = await uploadPhoto(file,{consent:analyze,note:controls.querySelector("[data-photo-note]")?.value.trim() || "",ticket_id:input.dataset.imageUpload||undefined,
           conversation_id:resident?state.conversation?.conversation_id:undefined});
         if (resident) {
           state.conversation = result;
@@ -195,4 +220,4 @@ function bindV2(openDialog,perform,refresh,render) {
   });
 }
 
-export {assetWarranty,bindV2,incidentsPanel,photoURL,queuePanel,ticketFacts,uploadControls,uploadPhoto};
+export {assetWarranty,bindV2,incidentsPanel,photoURL,quoteCards,queuePanel,ticketFacts,uploadControls,uploadPhoto};

@@ -140,6 +140,7 @@ class WebFlowTests(unittest.TestCase):
         self.assertIn("开了二十分钟", reply)
         self.assertIn("自查后仍有故障", reply)
         self.assertLess(reply.index("预估总价"), reply.index("确认派单"))
+        self.assertIn("判定依据", reply)
         self.assertIn("住户预估应付 ¥0.00", reply)
         self.assertIsNone(self.db.get_ticket(ticket_id)["assignee"])
         self.app.chat({"message": "确认派单", "conversation_id": first["conversation_id"]}, self.resident)
@@ -261,6 +262,9 @@ class WebFlowTests(unittest.TestCase):
             self.assertFalse(any(t["assignee"] for t in self.db.snapshot()["tickets"]))
         for asset in ("EQ-002", "EQ-003", "EQ-002"):
             response = self.app.chat({**request, "device_id": asset}, self.resident)
+            if response["state"] == "PROPOSING":
+                self.assertIsNone(self.db.get_ticket(response["session"]["ticket_id"])["assignee"])
+                response = self.app.chat({**request, "device_id": asset}, self.resident)
             self.assertEqual(response["state"], "FINISHED")
             request["conversation_id"] = begin()
         tickets = [t for t in self.app.snapshot(self.admin)["tickets"] if t["assignee"]]
@@ -355,7 +359,11 @@ class WebFlowTests(unittest.TestCase):
         for value in [*utterances, note, "故障识别错误"]:
             self.assertIn(value, context)
         self.assertEqual((updated["id"], updated["device"], updated["assignee"], updated["device_id"]),
-                         (ticket["id"], "plumbing", "C", "EQ-004"))
+                         (ticket["id"], "plumbing", None, "EQ-004"))
+        revised = self.db.get_estimate(updated["id"])
+        confirmed = self.app.action({"ticket_id": updated["id"], "action": "quote_confirm",
+            **{k: revised[k] for k in ("quote_id", "version", "resident_payable_cents")}}, self.resident)
+        self.assertEqual(confirmed["assignee"], "C")
         self.assertEqual(updated["original_text"], ticket["original_text"])
         self.assertEqual(self.db.snapshot()["reviews"], [])
 

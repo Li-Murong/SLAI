@@ -21,7 +21,7 @@ const icons = {
 };
 const icon = (name, cls = "") => `<svg class="icon ${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name] || icons.file}</svg>`;
 const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const activeStates = ["RETURN_REVIEWING","COLLECTING","SELF_SERVICE","AWAITING_ESTIMATE_CONFIRMATION","AWAITING_ACTUAL_CONFIRMATION","DIAGNOSING","INCIDENT_PENDING","AWAITING_REVIEW", "UNASSIGNED", "PENDING_ACCEPTANCE", "ACCEPTED", "IN_PROGRESS", "ON_HOLD"];
+const activeStates = ["AWAITING_ADMIN_CONFIRMATION","RETURN_REVIEWING","COLLECTING","SELF_SERVICE","AWAITING_ESTIMATE_CONFIRMATION","AWAITING_ACTUAL_CONFIRMATION","DIAGNOSING","INCIDENT_PENDING","AWAITING_REVIEW", "UNASSIGNED", "PENDING_ACCEPTANCE", "ACCEPTED", "IN_PROGRESS", "ON_HOLD"];
 const roles = {resident: ["住户报修", "chat", "RESIDENT SPACE"], technician: ["维修工作台", "wrench", "TECHNICIAN SPACE"], admin: ["运营管理", "grid", "OPERATIONS SPACE"]};
 const state = {
   data: null, user: null, csrf: "", role: "resident",
@@ -74,8 +74,12 @@ function originalReport(record) {
 }
 
 function eventLabel(event) {
+  if (event.kind === "technician_feedback") return "维修人员提交现场反馈";
+  if (event.detail.action === "submit_feedback") return "等待管理员复核结果";
   if (event.kind === "additional_report") return "住户补充了报修描述";
   if (event.kind === "return_review") return "退单转人工复核";
+  if (event.kind === "photo_review_started") return "收到图片，已暂停原报价确认";
+  if (event.kind === "quote_review_completed") return "补充证据已复核，原报价可继续确认";
   if (event.kind === "reassessed") return "智能体重新识别为 " + fault(event.detail);
   if (event.detail.action === "return" && event.detail.return_reason) return "维修工退回 · " + (state.data.return_reasons[event.detail.return_reason] || event.detail.return_reason);
   if (event.kind === "ESCALATED") return "已提交管理员复核";

@@ -82,7 +82,9 @@ class TicketReturnTests(V2Case):
                 note="确认水管接头漏水",
                 attachment_ids=[image["attachment_id"]],
             )
-        self.assertEqual((result["id"], result["assignee"], result["return_count"]), (ticket["id"], "C", 1))
+        self.assertEqual((result["id"], result["assignee"], result["return_count"]), (ticket["id"], None, 1))
+        self.assertEqual(result["status"], "AWAITING_ESTIMATE_CONFIRMATION")
+        self.assertEqual(self.accept_quote(result, "ESTIMATED")["assignee"], "C")
         self.restart()
         self.assertEqual(self.db.get_ticket(ticket["id"])["return_count"], 1)
         audit = self.db.audit(ticket["id"], self.admin)
@@ -207,6 +209,7 @@ class TicketReturnTests(V2Case):
         self.act(manual, "accept")
         self.act(manual, "start")
         self.diagnose(manual)
+        self.review(manual, "review_responsibility", responsibility="RESIDENT")
         self.accept_quote(manual, "ACTUAL")
         actual = self.quote(ticket, "ACTUAL")
         with patch.object(self.app.agent, "extract", side_effect=AssertionError("人工退单不能调用模型")):
@@ -239,6 +242,7 @@ class TicketReturnTests(V2Case):
         self.act(manual, "accept")
         self.act(manual, "start")
         self.diagnose(manual)
+        self.review(manual, "review_responsibility", responsibility="PROPERTY")
         previous = self.quote(manual, "ACTUAL")
         result = self.submit_return(manual)
         self.review(result, "review_responsibility", responsibility="RESIDENT")
