@@ -27,7 +27,7 @@ class HTTPTests(unittest.TestCase):
     def setUpClass(cls):
         cls.temp = TemporaryDirectory()
         cls.db = Database(Path(cls.temp.name) / "http.sqlite3")
-        cls.server = make_server(cls.db, port=0)
+        cls.server = make_server(cls.db, provider="demo", port=0)
         cls.server.RequestHandlerClass = QuietHandler
         password_hash = PBKDF2Passwords().hash(cls.password)
         for username, role, unit, technician in (("resident302", "resident", "302", None), ("resident401", "resident", "401", None),
@@ -81,11 +81,15 @@ class HTTPTests(unittest.TestCase):
         return self.request("/resident/api/snapshot", session=resident)[2]["tickets"][0]
 
     def test_separate_login_pages_and_unauthenticated_routes(self):
-        for portal in ("resident", "staff"):
+        for portal in ("resident", "technician", "admin"):
             self.assertEqual(self.request(f"/{portal}/login")[0], 200)
             self.assertEqual(self.request(f"/{portal}/api/snapshot")[0], 401)
+            status, headers, _ = self.request(f"/{portal}/app")
+            self.assertEqual((status, headers["Location"]), (303, f"/{portal}/login"))
+        status, headers, _ = self.request("/staff/login")
+        self.assertEqual((status, headers["Location"]), (303, "/"))
         status, headers, _ = self.request("/staff/admin")
-        self.assertEqual((status, headers["Location"]), (303, "/staff/login"))
+        self.assertEqual((status, headers["Location"]), (303, "/admin/app"))
         self.assertEqual(self.request("/api/snapshot")[0], 404)
 
     def test_cookie_flags_and_portal_roles(self):
@@ -97,6 +101,35 @@ class HTTPTests(unittest.TestCase):
         self.assertIn("Path=/resident", headers["Set-Cookie"])
         self.assertEqual(self.request("/staff/api/login", {"username": "resident302", "password": self.password})[0], 401)
         self.assertEqual(self.request("/resident/api/login", {"username": "admin", "password": self.password})[0], 401)
+
+    def test_three_role_logins_coexist_and_staff_logouts_are_isolated(self):
+        cookies, csrf = {}, {}
+        for portal, username in (("resident", "resident302"), ("technician", "techa"), ("admin", "admin")):
+            status, headers, result = self.request(f"/{portal}/api/login", {
+                "username": username, "password": self.password,
+            }, extra_headers={"Cookie": "; ".join(cookies.values())})
+            self.assertEqual(status, 200)
+            self.assertIn(f"Path=/{portal}", headers["Set-Cookie"])
+            self.assertEqual(result["user"]["home"], f"/{portal}/app")
+            cookies[portal] = headers["Set-Cookie"].split(";")[0]
+            csrf[portal] = result["csrf"]
+
+        self.assertEqual(len(set(cookies.values())), 3)
+        cookie_header = {"Cookie": "; ".join(cookies.values())}
+        for portal in cookies:
+            self.assertEqual(self.request(f"/{portal}/app", extra_headers=cookie_header)[0], 200)
+            status, _, session = self.request(f"/{portal}/api/session", extra_headers=cookie_header)
+            self.assertEqual((status, session["user"]["role"]), (200, portal))
+
+        self.assertEqual(self.request("/admin/api/login", {"username": "techa", "password": self.password})[0], 401)
+        self.assertEqual(self.request("/technician/api/login", {"username": "admin", "password": self.password})[0], 401)
+        technician = {"cookie": cookie_header["Cookie"], "csrf": csrf["technician"]}
+        status, headers, _ = self.request("/technician/api/logout", {}, technician)
+        self.assertEqual(status, 200)
+        self.assertIn("slai_technician_session=", headers["Set-Cookie"])
+        self.assertEqual(self.request("/technician/api/session", extra_headers=cookie_header)[0], 401)
+        for portal in ("resident", "admin"):
+            self.assertEqual(self.request(f"/{portal}/api/session", extra_headers=cookie_header)[0], 200)
 
     def test_snapshot_scope_is_enforced_server_side(self):
         resident, other = self.login("resident302"), self.login("resident401")
@@ -118,7 +151,7 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(self.request("/resident/api/action", {"ticket_id": ticket["id"], "action": "accept"}, resident)[0], 403)
         self.assertEqual(self.request("/staff/api/action", {"ticket_id": ticket["id"], "action": "accept", "technician_id": "A"}, worker)[0], 403)
         self.assertEqual(self.request("/staff/api/action", {"ticket_id": ticket["id"], "action": "accept"}, self.login("admin"))[0], 403)
-        self.assertEqual(self.request("/staff/admin", session=worker)[0], 403)
+        self.assertEqual(self.request("/admin/api/session", session=worker)[0], 401)
         self.assertEqual(self.request("/staff/api/snapshot", session=resident)[0], 401)
 
     def test_authenticated_lifecycle_and_log_ownership(self):

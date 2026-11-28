@@ -9,7 +9,7 @@ from maintenance_agent.providers.model import Agent, ModelError
 from maintenance_agent.providers.vision import Vision
 from maintenance.services.evidence import decode_image
 from maintenance.config import DEFAULT_DB
-from maintenance_agent.config import PROVIDERS, load_provider
+from maintenance_agent.config import DEFAULT_TEXT_PROVIDER, PROVIDERS, load_provider
 from storage.sqlite.database import TRANSITIONS, Database
 from maintenance.domain.models import Session
 from maintenance_agent.workflow import Workflow
@@ -79,7 +79,7 @@ def chat(workflow: Workflow, trace: bool):
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="长租公寓智能报修与派单原型")
-    parser.add_argument("--provider", choices=PROVIDERS, default=os.getenv("SLAI_PROVIDER", "openai").lower())
+    parser.add_argument("--provider", choices=PROVIDERS, default=os.getenv("SLAI_PROVIDER", DEFAULT_TEXT_PROVIDER).lower())
     parser.add_argument("--db", type=Path, default=DEFAULT_DB, help="SQLite 数据库文件")
     parser.add_argument("--trace", action="store_true", help="显示本轮工具及结果")
     parser.add_argument("--check-api", choices=[*PROVIDERS, "all"], help="检查模型的结构化工具调用，不写入数据库")
@@ -103,11 +103,12 @@ def main() -> int:
         try:
             vision = Vision.configured()
             if not vision:
-                raise ValueError("未设置 SLAI_VISION_API_KEY")
+                raise ValueError("请设置 SLAI_VISION_API_KEY 或 OPENAI_API_KEY，或检查 APIs/OPENAI API key.txt")
             with args.check_vision.open("rb") as stream:
                 image,mime = decode_image(base64.b64encode(stream.read(3*1024*1024+1)).decode())
             observation = vision.analyze(image,mime)
             print(f"视觉模型 {vision.model}：{observation['status']}，观察数 {len(observation['observations'])}")
+            print(f"图片描述：{observation['description']}")
             return 0
         except (ModelError,ValueError,OSError) as exc:
             parser.exit(1,f"视觉接口检查失败：{exc}\n")

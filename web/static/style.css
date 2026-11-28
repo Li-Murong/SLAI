@@ -37,3 +37,58 @@
 .photo-grid img, .chat-photo { width: 100%; max-width: 240px; max-height: 160px; object-fit: contain; border-radius: 8px; }
 .photo-grid small { display: block; }
 .queue-panel .review-item { overflow: auto; }
+
+#action-dialog:has(.review-price-reference) { width: min(760px, calc(100% - 24px)); }
+.review-price-reference { margin: 10px 0; border: 1px solid var(--line); border-radius: 8px; }
+.review-price-reference table { min-width: 440px; }
+.review-price-reference th, .review-price-reference td { padding: 8px; }
+.review-price-reference tbody th { text-align: left; font-weight: 500; }
+.review-price-reference tbody small { display: block; }
+.review-price-reference .review-price-match { background: #f9f3ec; }
+.review-price-inputs { margin: 0; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; }
+.review-price-inputs > div { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.review-price-inputs input { width: 100%; }
+
+.technician-heading p { color: #5d6675; }
+.technician-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.technician-summary .work-number { min-width: 0; padding: 0 8px; text-align: left; }
+.technician-summary .work-number:first-child { border: 0; }
+.technician-summary .work-number + .work-number { padding-left: 16px; }
+.technician-summary strong { color: var(--ink); font-size: clamp(16px, 2vw, 25px); }
+.technician-summary small { font-size: 12px; font-weight: 500; }
+.technician-summary .work-number > span { color: #5d6675; font-size: 11px; }
+.technician-tasks .work-tabs { gap: 10px; flex-wrap: wrap; padding: 0 14px; }
+.technician-tasks .work-tabs button { color: #5d6675; }
+.technician-tasks .work-tabs button.selected { color: #a3431c; }
+.technician-tasks .work-tabs span { font-variant-numeric: tabular-nums; }
+.technician-tasks .task-items { display: block; max-height: 620px; overflow: auto; }
+.task-group + .task-group { margin-top: 16px; }
+.task-group > h3 { margin: 4px 6px 8px; font-size: 12px; color: #5d6675; }
+.technician-tasks .task-item { min-width: 0; max-width: none; padding: 12px; margin: 0 0 6px; border-color: var(--line); }
+.technician-tasks .task-item.selected { border-color: #d6946d; background: #fff7ef; }
+.technician-tasks .task-item:focus-visible, .technician-tasks .work-tabs button:focus-visible { outline: 2px solid #a3431c; outline-offset: -2px; }
+.technician-tasks .task-item .task-item-top > span:last-child { display: inline-flex; font-size: 10px; }
+.task-item-top strong { display: inline-flex; align-items: center; gap: 3px; color: var(--ink); font-size: 13px; }
+.task-item-top .icon { width: 13px; height: 13px; }
+.technician-tasks .task-item h3 { margin: 7px 0 4px; font-size: 14px; }
+.technician-tasks .task-item p { color: #5d6675; }
+.task-card-meta { display: flex; flex-wrap: wrap; gap: 4px 7px; margin-top: 8px; color: #5d6675; font-size: 11px; }
+.task-attention { color: #96391b; background: #fce9e1; padding: 0 5px; border-radius: 4px; font-size: 11px; font-weight: 600; }
+.task-schedule { margin-top: 18px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 9px; background: #f8f9fb; }
+.task-schedule > div { display: flex; align-items: center; gap: 7px; }
+.task-schedule > div .subtle { margin-left: auto; }
+.task-schedule dl { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 9px 0 0; }
+.task-schedule dt { color: #5d6675; font-size: 11px; }
+.task-schedule dd { margin: 0; font-size: 13px; font-weight: 500; }
+.task-schedule p { margin: 8px 0 0; color: #5d6675; font-size: 12px; }
+#work-detail .work-actions { flex-wrap: wrap; padding: 14px 0 16px; }
+#work-detail .note-save { justify-content: flex-end; }
+#work-detail .detail-timeline summary { cursor: pointer; font-weight: 500; }
+#work-detail .detail-timeline .timeline { margin-top: 14px; }
+@media (max-width: 760px) {
+  .technician-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .technician-summary .work-number + .work-number { padding-left: 8px; }
+  .technician-tasks .task-items { max-height: 310px; }
+  #work-detail { scroll-margin-top: 16px; }
+}
+.inquiry-progress { margin: 10px 24px 0; color: #5d6675; font-size: 12px; }

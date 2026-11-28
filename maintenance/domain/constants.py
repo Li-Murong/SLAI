@@ -3,7 +3,7 @@ STATUSES = {
     "INCIDENT_PENDING": "等待群体事件处理", "DIAGNOSING": "现场诊断中", "AWAITING_ACTUAL_CONFIRMATION": "待实际费用确认",
     "RETURN_REVIEWING": "退单复判中",
     "AWAITING_REVIEW": "待人工派单", "UNASSIGNED": "待派单", "PENDING_ACCEPTANCE": "待接单", "ACCEPTED": "待上门",
-    "ON_HOLD": "已挂起", "IN_PROGRESS": "维修中", "RESOLVED": "已完成", "CANCELLED": "已结束",
+    "ON_HOLD": "已挂起", "IN_PROGRESS": "维修中", "RESOLVED": "已完成", "CANCELLED": "已完成",
 }
 
 RETURN_REASONS = {"misclassified": "故障识别错误", "outside_skill": "超出维修能力", "other": "其他原因"}

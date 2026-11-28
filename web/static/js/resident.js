@@ -8,14 +8,39 @@ function devicePicker(type) {
   return `<label>报修设备 <select id="report-device"><option value="">请选择设备</option>${devices.map(d => `<option value="${esc(d.device_id)}">${esc(d.location)} · ${esc(d.model_name)}（${esc(d.device_id)}）</option>`).join("")}<option value="未登记" data-unlisted>设备未在清单中</option></select></label>`;
 }
 
+function confirmationStrip(conversation) {
+  if (!conversation) return "";
+  const ticket = state.data.tickets.find(t => t.id === conversation.session.ticket_id);
+  const choosingAsset = conversation.state==="CLARIFYING" &&
+    conversation.session.missing_information?.join()==="device_id";
+  if (choosingAsset) return `<div class="confirmation-strip">${devicePicker(conversation.session.report.device)}
+    <button class="button primary compact" data-message="查看预估报价" ${state.sending ? "disabled" : ""}>查看预估报价</button></div>`;
+  if (conversation.state!=="PROPOSING" || !ticket || ticket.human_control) return "";
+  const buttons = [];
+  if (ticket.status==="SELF_SERVICE") {
+    buttons.push(["查看预估报价","primary"]);
+  } else if (["COLLECTING","UNASSIGNED"].includes(ticket.status) &&
+             ticket.quotes.some(q => q.quote_type==="ESTIMATED" && ["CONFIRMED","NOT_REQUIRED"].includes(q.status))) {
+    buttons.push(["确认派单","primary"]);
+  }
+  if (ticket.self_service_rule && ["SELF_SERVICE","COLLECTING","AWAITING_ESTIMATE_CONFIRMATION"].includes(ticket.status)) {
+    buttons.push(["已恢复","secondary"]);
+  }
+  if (!buttons.length) return "";
+  return `<div class="confirmation-strip">${buttons.map(([label, style]) =>
+    `<button class="button ${style} compact" data-message="${label}" ${state.sending ? "disabled" : ""}>${label}</button>`).join("")}</div>`;
+}
+
 function residentPage() {
   const conversation = state.conversation;
+  const inquiry = conversation?.state === "CLARIFYING" ? conversation.session : null;
   return `${pageHeading("A LITTLE HELP, A BETTER HOME", "让维修，少一点等待。", "说说遇到的问题，剩下的交给我们。", `<span class="select-control">${icon("pin")} ${esc(state.data.units[0]?.region || "")} · ${esc(state.unit)} 房</span>`) }
-    <section class="welcome-banner"><div class="banner-icon">${icon("home")}</div><div><strong>家的小问题，我们一起解决。</strong><p>描述故障 → 确认派单 → 上门维修，全程进度随时可查。</p></div><span class="banner-tag">${icon("spark")} 智慧服务，温暖到家</span></section>
+    <section class="welcome-banner"><div class="banner-icon">${icon("home")}</div><div><strong>家的小问题，我们一起解决。</strong><p>描述故障 → 查看预估报价 → 确认派单，全程进度随时可查。</p></div><span class="banner-tag">${icon("spark")} 智慧服务，温暖到家</span></section>
     <div class="resident-layout"><section class="panel chat-panel"><div class="panel-header"><div class="assistant-identity"><span class="assistant-avatar">${icon("spark")}</span><div><h2>小寓 · 报修助手</h2><p><i class="tiny-dot"></i>${state.data.provider === "demo" ? "离线演示模式 · 规则识别" : `${esc(state.data.provider)} 智能体已就绪`}</p></div></div><button class="text-button" id="new-chat" ${state.sending ? "disabled" : ""}>${icon("plus")} 新建报修</button></div>
     <div class="chat-body"><div class="chat-date">本次报修 · ${esc(state.unit)} 房</div><div class="messages" aria-live="polite" aria-relevant="additions"><div class="message assistant"><span class="message-avatar">${icon("spark")}</span><div><div class="bubble">你好，我是小寓，你的专属报修助手。<br>家里有什么需要帮忙的吗？告诉我<strong>故障设备和具体表现</strong>，我来协助你安排维修。</div><span class="message-meta">小寓 · 随时为你服务</span></div></div>${(conversation?.messages || []).map(m => `<div class="message ${m.role}">${m.role === "assistant" ? `<span class="message-avatar">${icon("spark")}</span>` : ""}<div><div class="bubble">${esc(m.content)}${m.attachment_id ? `<img class="chat-photo" src="${photoURL(m.ticket_id,m.attachment_id)}" alt="故障图片预览">` : ""}</div><span class="message-meta">${m.role === "assistant" ? "小寓" : "我"}</span></div></div>`).join("")}${state.sending ? '<div class="typing">小寓正在处理<span>···</span></div>' : ""}</div>
     ${!conversation ? `<div class="quick-start"><span>试着从这里开始</span><div>${[["空调不制冷", "空调不制冷，没有异响和焦味"], ["下水道堵塞", "下水道堵塞了"], ["水龙头漏水", "水龙头一直漏水"]].map(([name, text]) => `<button class="quick-chip" data-message="${esc(text)}">${name}${icon("arrow")}</button>`).join("")}</div></div>` : ""}</div>
-    ${conversation && (conversation.state==="PROPOSING" || (conversation.state==="CLARIFYING" && conversation.session.missing_information?.join()==="device_id")) ? `<div class="confirmation-strip">${devicePicker(conversation.session.report.device) || "<span>确认信息后，可安排维修人员</span>"}<button class="button primary compact" data-message="确认派单" ${state.sending ? "disabled" : ""}>确认派单 ${icon("arrow")}</button>${state.data.tickets.some(t=>t.id===conversation.session.ticket_id && t.status==="SELF_SERVICE") ? '<button class="button secondary compact" data-message="已恢复">已恢复</button>' : ""}</div>` : ""}
+    ${inquiry?.inquiry_count ? `<p class="inquiry-progress" role="status">排查问询 ${Number(inquiry.inquiry_count)} / ${Math.min(5, Number(inquiry.max_inquiry_rounds))}</p>` : ""}
+    ${confirmationStrip(conversation)}
     <form id="chat-form" class="composer"><label class="sr-only" for="message">报修描述</label><textarea id="message" rows="2" maxlength="2000" placeholder="例如：空调从昨晚开始不制冷了…" ${state.sending ? "disabled" : ""}>${esc(state.draft)}</textarea><div class="composer-bottom"><span>Enter 发送 · Shift + Enter 换行</span><button class="send-button" aria-label="发送报修描述" ${state.sending ? "disabled" : ""}>${icon("send")}</button></div></form>
     ${uploadControls(conversation?.session.ticket_id)}<div class="chat-footnote">${icon("file")} 报修信息仅用于本地演示工单处理</div></section>
     ${residentAside()}</div>`;

@@ -7,7 +7,8 @@ from storage.catalog import DEVICE_TYPES as DEVICES, FAULT_TYPES, SYMPTOMS
 
 ANALYSIS_LISTS = ("confirmed_facts", "missing_information", "evidence_ids", "responsibility_evidence", "conflicting_evidence")
 ANALYSIS_FIELDS = (*ANALYSIS_LISTS, "device_id", "fault_type", "incident_scope", "suspected_cause",
-                   "proposed_responsibility", "next_question", "recommended_action", "uncertainty_reason")
+                   "proposed_responsibility", "next_question", "recommended_action", "uncertainty_reason", "self_check_outcome",
+                   "clarification_field", "unsupported_item", "symptom_evidence")
 RETURN_ANALYSIS_FIELDS = ("repair_scope", "repair_plan")
 
 FIELDS = ("unit_id", "device", "symptom", "detail", "reported_at", "hazard_signals")
@@ -41,6 +42,10 @@ class Report:
             raise ValueError("责任建议无效")
         if value.get("recommended_action") not in {None, "QUESTION", "SELF_SERVICE", "DISPATCH", "HUMAN", "SAFETY"}:
             raise ValueError("流程建议无效")
+        if value.get("clarification_field") not in {None, "device", "symptom", "scope", "device_id"}:
+            raise ValueError("追问信息类型无效")
+        if value.get("self_check_outcome") not in {None, "UNTRIED", "STILL_BROKEN", "RESTORED"}:
+            raise ValueError("自处理结果无效")
         if value.get("repair_scope") not in {None, "UNCHANGED", "CHANGED", "UNVERIFIED"}:
             raise ValueError("维修改动类型无效")
         if value.get("fault_type") and FAULT_TYPES.get(value["fault_type"]) is None:

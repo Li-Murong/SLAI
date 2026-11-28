@@ -205,9 +205,7 @@ class TicketOperations:
             not category
             or category[0] != ticket["device"]
             or not all(isinstance(s, str) and s.strip() and len(s) <= 2000 for s in required)
-            or not isinstance(line_items, dict)
-            or set(line_items) != set(billing.CHARGES)
-            or any(type(v) is not int or not 0 <= v <= 10000000 for v in line_items.values())
+            or not billing.valid_line_items(line_items)
             or not isinstance(parts, list)
             or len(parts) > 30
             or any(
@@ -284,9 +282,11 @@ class TicketOperations:
             return self.escalate(conn, ticket, "现场诊断后责任证据不足", "RESPONSIBILITY", False)
         return self.offer_repair(conn, ticket, diagnosis, actor, now)
 
-    def offer_repair(self, conn, ticket, diagnosis, actor, now):
+    def offer_repair(self, conn, ticket, diagnosis, actor, now, *, price_rules=None):
         tid = ticket["id"]
-        actual = billing.quote(conn, ticket, "ACTUAL", diagnosis["line_items"], ["ONSITE"], now, actor)
+        actual = billing.quote(
+            conn, ticket, "ACTUAL", diagnosis["line_items"], price_rules or ["ONSITE"], now, actor
+        )
         wait = actual["status"] == "PENDING_CONFIRMATION"
         if not ticket["assignee"] and ticket["return_count"]:
             if not scheduling.candidates(conn, ticket, now):

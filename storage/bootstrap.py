@@ -24,7 +24,7 @@ def initialize_demo_accounts(auth, db):
         for username, name, role, unit_id, technician_id in missing:
             password = secrets.token_urlsafe(15)
             auth.create_account(username, password, name, role, unit_id, technician_id)
-            portal = "/resident/login" if role == "resident" else "/staff/login"
+            portal = f"/{role}/login"
             stream.write(f"{name} | {portal} | 账号：{username} | 密码：{password}\n")
             stream.flush()
     return credential_path

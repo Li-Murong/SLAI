@@ -1,20 +1,18 @@
-const staff = location.pathname.startsWith("/staff/");
-const portal = staff ? "staff" : "resident";
+const portal = location.pathname.split("/")[1];
+const staff = portal !== "resident";
+const label = {resident:"住户", technician:"维修工", admin:"管理员"}[portal];
 const $ = selector => document.querySelector(selector);
 if (staff) {
   document.body.classList.add("staff-login");
-  document.title = "SLAI · 员工登录";
+  document.title = `SLAI · ${label}登录`;
   $("#story-eyebrow").textContent = "GOOD SERVICE STARTS WITH YOU";
   $("#story-title").innerHTML = "把每一份安心，<br>交给专业的人。";
   $("#story-description").innerHTML = "有序协作，用心响应。<br>让每一次维修服务，都有始有终。";
-  $("#portal-label").textContent = "员工工作入口";
+  $("#portal-label").textContent = `${label}工作入口`;
   $("#login-title").textContent = "很高兴，与你共事。";
-  $("#login-subtitle").textContent = "管理员与维修人员，请使用员工账号登录。";
-  $("#username-label").textContent = "员工账号";
-  $("#submit-label").textContent = "登录员工工作台";
-  $("#other-portal-copy").textContent = "你是公寓住户？";
-  $("#other-portal-link").textContent = "前往住户入口 →";
-  $("#other-portal-link").href = "/resident/login";
+  $("#login-subtitle").textContent = `请使用${label}账号登录。`;
+  $("#username-label").textContent = `${label}账号`;
+  $("#submit-label").textContent = `登录${label}端`;
 } else document.title = "SLAI · 住户登录";
 
 $("#toggle-password").onclick = () => {
@@ -41,6 +39,6 @@ $("#login-form").onsubmit = async event => {
   } catch (error) {
     $("#login-error").textContent = error instanceof TypeError ? "暂时无法连接服务，请稍后重试。" : error.message;
     submit.disabled = false;
-    $("#submit-label").textContent = staff ? "登录员工工作台" : "登录住户端";
+    $("#submit-label").textContent = `登录${label}端`;
   }
 };

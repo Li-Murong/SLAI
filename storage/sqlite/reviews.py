@@ -196,6 +196,12 @@ class Reviews:
                 if job and job.status == "RUNNING":
                     raise ValueError("请先安全暂停，再更改责任及报价")
                 diagnosis = json.loads(ticket["diagnosis_json"] or "null")
+                reviewed_prices = options.get("repair_line_items")
+                if reviewed_prices is not None:
+                    if not billing.valid_line_items(reviewed_prices):
+                        raise ValueError("维修费需要填写上门、人工及配件三项非负整数分")
+                    if not diagnosis and not billing.price_for(conn, ticket, billing.business_date(now)):
+                        raise ValueError("请先核实故障类型或完成现场诊断，再录入维修费")
                 if diagnosis and job:
                     person.finish_job(job, now, "CANCELLED")
                     scheduling.save_job(conn, job, now)
@@ -213,7 +219,20 @@ class Reviews:
                     )
                     billing.supersede(conn, tid, "ACTUAL")
                     conn.execute("UPDATE tickets SET manual_dispatch=1 WHERE id=?", (tid,))
-                    result = self.offer_repair(conn, self.ticket(conn, tid), diagnosis, actor_id, now)
+                    if reviewed_prices is not None:
+                        diagnosis["line_items"] = reviewed_prices
+                        conn.execute(
+                            "UPDATE tickets SET diagnosis_json=? WHERE id=?",
+                            (json.dumps(diagnosis, ensure_ascii=False), tid),
+                        )
+                    result = self.offer_repair(
+                        conn,
+                        self.ticket(conn, tid),
+                        diagnosis,
+                        actor_id,
+                        now,
+                        price_rules=["ONSITE", "MANUAL_REVIEW"] if reviewed_prices is not None else None,
+                    )
                     status = "DISPATCHED" if result["status"] != "AWAITING_REVIEW" else "PENDING"
                 else:
                     billing.supersede(conn, tid, "ESTIMATED")
@@ -232,6 +251,7 @@ class Reviews:
                         actor=actor_id,
                         override=payer,
                         route=False,
+                        reviewed_prices=reviewed_prices,
                     )
                     if self.ticket(conn, tid)["status"] != "AWAITING_REVIEW":
                         conn.execute("UPDATE reviews SET category='RESPONSIBILITY' WHERE id=?", (review_id,))
@@ -262,6 +282,11 @@ class Reviews:
                     "action": action,
                     "actor_id": actor_id,
                     "note": note,
+                    **(
+                        {"repair_line_items": options["repair_line_items"]}
+                        if action == "review_responsibility" and options.get("repair_line_items") is not None
+                        else {}
+                    ),
                     "review_id": review_id,
                     "from": review["status"],
                     "to": status,
@@ -377,7 +402,7 @@ class Reviews:
         with self.connection(write=True) as conn:
             ticket = self.ticket(conn, tid)
             if not ticket or ticket["status"] in TERMINAL:
-                raise ValueError("工单已结束或不存在")
+                raise ValueError("请对仍在处理的工单发起协调")
             now = self.now()
             if action == "coordinate":
                 return self.escalate(conn, ticket, note, "COORDINATION", urgent)

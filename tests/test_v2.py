@@ -279,6 +279,60 @@ class InquiryAndSelfServiceTests(V2Case):
         vague = self.chat("水管漏水", conversation=vague)
         self.assertEqual((vague["session"]["inquiry_count"], vague["state"]), (2, "PROPOSING"))
 
+    def test_vague_report_rejects_guess_and_collects_device_then_symptom(self):
+        reports = [
+            Report(device="air_conditioner", symptom="not_cooling"),
+            Report(device="air_conditioner", symptom="not_cooling"),
+            Report(device="air_conditioner", symptom="leak"),
+        ]
+        with patch.object(self.app.agent, "extract", side_effect=reports):
+            first = self.chat("家里的设备有点不对劲")
+            second = self.chat("是空调", conversation=first)
+            result = self.chat("室内机开了一会儿就开始滴水", conversation=second)
+        self.assertEqual(first["session"]["missing_information"], ["device", "symptom"])
+        self.assertEqual(second["session"]["missing_information"], ["symptom"])
+        self.assertNotIn("预估总价", second["messages"][-1]["content"])
+        self.assertEqual(result["session"]["inquiry_count"], 2)
+        self.assertEqual(result["session"]["report"]["symptom"], "leak")
+        self.assertIn("预估总价 ¥100.00", result["messages"][-1]["content"])
+
+    def test_unspecified_known_problem_does_not_trigger_early_human_review(self):
+        guessed = Report(
+            device="other",
+            symptom="other",
+            requested_tool="request_human_review",
+            analysis={"unsupported_item": "空调"},
+        )
+        with patch.object(self.app.agent, "extract", return_value=guessed):
+            first = self.chat("空调坏了，没有异响")
+        self.assertEqual(
+            (first["state"], first["session"]["missing_information"]), ("CLARIFYING", ["symptom"])
+        )
+        self.assertEqual(first["session"]["report"]["device"], "air_conditioner")
+        self.assertEqual(self.app.snapshot(self.admin)["reviews"], [])
+
+        generic = Report(
+            device="other",
+            symptom="other",
+            requested_tool="request_human_review",
+            analysis={"unsupported_item": "家里的设备"},
+        )
+        with patch.object(self.app.agent, "extract", return_value=generic):
+            first = self.chat("家里的设备有点问题", "105")
+        self.assertEqual(
+            (first["state"], first["session"]["missing_information"][0]), ("CLARIFYING", "device")
+        )
+
+    def test_outage_scope_is_clarified_before_creating_reports(self):
+        first = self.chat("我这里停电了")
+        self.assertEqual(first["session"]["missing_information"], ["scope"])
+        with self.db.connection() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM fault_reports").fetchone()[0], 0)
+        response = self.chat("整屋都停电了", conversation=first)
+        self.assertIn("预估总价", response["messages"][-1]["content"])
+        with self.db.connection() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM fault_reports").fetchone()[0], 1)
+
     def five(self, unit, final):
         conversation = self.chat("空调坏了", unit)
         for i in range(2, 6):
@@ -305,6 +359,101 @@ class InquiryAndSelfServiceTests(V2Case):
         self.assertIn(
             "已核查", [m["content"] for m in self.db.audit(ticket["id"], self.admin)["conversation"]]
         )
+
+    def test_repeated_uncertain_replies_transfer_at_five_even_if_model_guesses(self):
+        result = self.chat("空调坏了")
+        ticket_id = result["session"]["ticket_id"]
+        guessed = Report(device="air_conditioner", symptom="no_power")
+        for count in range(1, 6):
+            self.assertEqual((result["state"], result["session"]["inquiry_count"]), ("CLARIFYING", count))
+            if count == 3:
+                self.restart()
+            with patch.object(self.app.agent, "extract", return_value=guessed):
+                result = self.app.chat(
+                    {"message": "我也不知道", "conversation_id": result["conversation_id"]}, self.resident()
+                )
+        session = result["session"]
+        self.assertEqual((result["state"], session["inquiry_count"]), ("ESCALATED", 5))
+        self.assertEqual(session["ticket_id"], ticket_id)
+        self.assertEqual(session["missing_information"], ["symptom"])
+        self.assertEqual(len(set(session["asked_questions"])), 5)
+        (review,) = self.app.snapshot(self.admin)["reviews"]
+        self.assertEqual((review["ticket_id"], review["category"]), (ticket_id, "INQUIRY_LIMIT"))
+        self.assertEqual(self.db.audit(ticket_id, self.admin)["quotes"], [])
+
+    def upload_picture(self, conversation, *, consent=True):
+        png = BytesIO()
+        Image.new("RGB", (20, 20)).save(png, "PNG")
+        return self.app.upload(
+            {
+                "image": base64.b64encode(png.getvalue()).decode(),
+                "consent": consent,
+                "conversation_id": conversation["conversation_id"],
+            },
+            self.resident(),
+        )
+
+    def test_photo_description_becomes_a_new_agent_turn_and_remains_available(self):
+        description = "壁挂式空调室内机底缘附着多颗水滴。"
+        vision = Mock()
+        vision.analyze.return_value = {
+            "status": "ANALYZED",
+            "device_type": "air_conditioner",
+            "image_quality": "CLEAR",
+            "description": description,
+            "observations": ["空调室内机底缘可见水滴"],
+            "visible_symptom": "leak",
+            "limitations": "无法确定水滴来源",
+        }
+        self.restart(vision)
+        first = self.chat("空调坏了")
+        extracted_reports = [
+            Report(device="air_conditioner", analysis={"clarification_field": "symptom"}),
+            Report(device="air_conditioner", symptom="leak"),
+        ]
+        with patch.object(self.app.agent, "extract", side_effect=extracted_reports) as extract:
+            result = self.upload_picture(first)
+            turn = extract.call_args.args[0]
+            self.assertEqual(turn[-1]["role"], "user")
+            self.assertIn(description, turn[-1]["content"])
+            self.assertIn("并非住户陈述", turn[-1]["content"])
+            context = json.loads(turn[0]["content"].split("。", 1)[1])
+            self.assertEqual(context["current_photo"]["description"], description)
+            self.assertEqual(context["current_photo"]["visible_symptom"], "leak")
+            self.assertNotIn("relative_path", context["current_photo"])
+            self.chat("地面也是湿的", conversation=result)
+            context = json.loads(extract.call_args.args[0][0]["content"].split("。", 1)[1])
+            self.assertIsNone(context["current_photo"])
+            self.assertEqual(context["photo_evidence"][0]["description"], description)
+        self.assertEqual((result["state"], result["session"]["inquiry_count"]), ("PROPOSING", 1))
+        self.assertIn(f"图片描述：{description}", result["messages"][-1]["content"])
+        self.assertIn("预估总价", result["messages"][-1]["content"])
+        ticket_id = first["session"]["ticket_id"]
+        self.assertIsNone(self.db.get_ticket(ticket_id)["assignee"])
+        audit = self.db.audit(ticket_id, self.admin)
+        self.assertEqual(audit["evidence"][0]["analysis"]["description"], description)
+
+    def test_fifth_question_waits_through_quote_and_unrecognized_photo_then_reviews_partial_photo(self):
+        vision = Mock()
+        vision.analyze.return_value = {
+            "status": "ANALYZED",
+            "device_type": "air_conditioner",
+            "image_quality": "LIMITED",
+            "description": "画面拍到了壁挂空调，无法看清底部或显示屏。",
+            "observations": ["画面中有一台壁挂式空调"],
+        }
+        self.restart(vision)
+        result = self.chat("空调坏了")
+        for _ in range(4):
+            result = self.chat("我也不知道", conversation=result)
+        result = self.chat("大概多少钱", conversation=result)
+        result = self.upload_picture(result, consent=False)
+        vision.analyze.assert_not_called()
+        self.assertEqual((result["state"], result["session"]["inquiry_count"]), ("CLARIFYING", 5))
+        result = self.upload_picture(result)
+        self.assertEqual((result["state"], result["session"]["inquiry_count"]), ("ESCALATED", 5))
+        self.assertIn("图片描述", result["messages"][-1]["content"])
+        self.assertEqual(self.app.snapshot(self.admin)["reviews"][0]["category"], "INQUIRY_LIMIT")
 
     def test_idempotent_message_progress_and_image(self):
         mid = uuid4().hex
@@ -340,6 +489,9 @@ class InquiryAndSelfServiceTests(V2Case):
         second, c2 = self.case("空调不制冷", "105", False)
         result = self.chat("自处理失败", "105", c2)
         self.assertEqual(result["session"]["ticket_id"], second["id"])
+        self.assertEqual(self.db.get_ticket(second["id"])["status"], "COLLECTING")
+        self.assertIn("预估总价", result["messages"][-1]["content"])
+        self.chat("确认派单", "105", result)
         self.assertEqual(self.db.get_ticket(second["id"])["status"], "PENDING_ACCEPTANCE")
         third, old = self.case("空调不制冷", "204", False)
         self.clock += timedelta(hours=72)
@@ -353,6 +505,42 @@ class InquiryAndSelfServiceTests(V2Case):
 
 
 class BillingEvidenceIncidentsTests(V2Case):
+    def test_repair_price_catalog_is_current_and_only_in_admin_snapshot(self):
+        with self.db.connection(write=True) as conn:
+            conn.execute(
+                """INSERT INTO repair_prices
+                SELECT 'P-expired',model_id,device_type_id,fault_type_id,visit_fee_cents,labor_fee_cents,
+                       parts_fee_cents,estimated_diagnosis_minutes,estimated_repair_minutes,
+                       suggested_parts,'2020-01-01','2020-12-31'
+                FROM repair_prices WHERE price_id='P-air_conditioner-leak'"""
+            )
+        rows = {row["price_id"]: row for row in self.app.snapshot(self.admin)["repair_price_catalog"]}
+        self.assertIn("P-air_conditioner-leak", rows)
+        self.assertEqual(rows["P-air_conditioner-leak"]["labor_fee_cents"], 7000)
+        self.assertNotIn("P-expired", rows)
+        self.assertNotIn("repair_price_catalog", self.app.snapshot(self.resident()))
+
+    def test_admin_reviewed_repair_estimate_survives_release_and_dispatch(self):
+        initial, conversation = self.case("空调漏水", dispatch=False)
+        escalated = self.chat("请转人工", conversation=conversation)
+        prices = {"visit_fee_cents": 3000, "labor_fee_cents": 9250, "parts_fee_cents": 1800}
+        with self.assertRaises(ValueError):
+            self.review(
+                initial,
+                "review_responsibility",
+                responsibility="PROPERTY",
+                repair_line_items={**prices, "labor_fee_cents": -1},
+            )
+        self.review(initial, "review_responsibility", responsibility="PROPERTY", repair_line_items=prices)
+        estimate = self.quote(initial, "ESTIMATED")
+        self.assertEqual(estimate["total_amount_cents"], sum(prices.values()))
+        self.assertIn("MANUAL_REVIEW", estimate["price_rule_ids"])
+        self.review(initial, "review_release")
+        self.chat("确认派单", conversation=escalated)
+        ticket = self.db.get_ticket(initial["id"])
+        self.assertEqual(ticket["status"], "PENDING_ACCEPTANCE")
+        self.assertEqual(self.quote(ticket, "ESTIMATED")["quote_id"], estimate["quote_id"])
+
     def test_same_amount_requires_both_confirmations_and_frees_queue(self):
         t, conversation = self.case("我不小心撞坏空调外壳了", "104")
         self.assertEqual((t["responsibility"], t["status"]), ("RESIDENT", "AWAITING_ESTIMATE_CONFIRMATION"))

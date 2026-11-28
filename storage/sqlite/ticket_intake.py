@@ -83,8 +83,22 @@ class TicketIntake:
                 return self.escalate(conn, ticket, "未登记的设备", "UNKNOWN", False), [], False
             asset_id = selected["device_id"] if selected else None
             old_fault = (ticket["device"], ticket["symptom"], ticket["device_id"])
-            if old_fault != (report.device, report.symptom, asset_id):
+            fault_changed = old_fault != (report.device, report.symptom, asset_id)
+            confirmed_review = (
+                authorize
+                and not fault_changed
+                and not conflict
+                and ticket["original_text"] == original_text
+                and self.reviewed_estimate(conn, ticket_id)
+            )
+            if fault_changed:
                 billing.supersede(conn, ticket_id)
+                if ticket["self_service_rule"]:
+                    conn.execute(
+                        """UPDATE tickets SET status='COLLECTING',self_service_at=NULL,archive_at=NULL,
+                           self_service_rule=NULL,self_service_advice=NULL WHERE id=?""",
+                        (ticket_id,),
+                    )
             conn.execute(
                 """UPDATE tickets SET device=?,symptom=?,detail=?,device_id=?,original_text=?,reported_at=?,
                 authorized=MAX(authorized,?) WHERE id=?""",
@@ -155,8 +169,10 @@ class TicketIntake:
             if prior:
                 conn.execute("UPDATE tickets SET related_ticket_id=? WHERE id=?", (prior["id"], ticket_id))
             if resolved:
-                if ticket["status"] != "SELF_SERVICE":
+                if not ticket["self_service_rule"]:
                     raise ValueError("此故障需要专业检查")
+                conn.execute("UPDATE tickets SET status='SELF_SERVICE' WHERE id=?", (ticket_id,))
+                billing.supersede(conn, ticket_id)
                 self.close_self_service(conn, ticket, "RESIDENT_CONFIRMED", now)
                 return self.ticket(conn, ticket_id), [], False
             if self_service and not ticket["authorized"]:
@@ -182,9 +198,44 @@ class TicketIntake:
                 )
                 return self.ticket(conn, ticket_id), [], False
             ranked = self.estimate_and_route(
-                conn, ticket, selected, now, evidence=evidence, conflict=conflict
+                conn,
+                ticket,
+                selected,
+                now,
+                evidence=evidence,
+                conflict=conflict,
+                reassessed=bool(confirmed_review),
             )
             return self.ticket(conn, ticket_id), ranked, False
+
+    def get_estimate(self, ticket_id):
+        with self.connection() as conn:
+            ticket = self.ticket(conn, ticket_id)
+            estimate = billing.latest(conn, ticket_id, "ESTIMATED")
+            if estimate and estimate["status"] not in {"SUPERSEDED", "DISPUTED"}:
+                return {**estimate, "line_items": json.loads(estimate["line_items"])}
+            if ticket and ticket["status"] == "SELF_SERVICE":
+                price = billing.price_for(conn, ticket, billing.business_date(self.now()))
+                if price and all(price[key] is not None for key in billing.CHARGES):
+                    items = {key: price[key] for key in billing.CHARGES}
+                    return {
+                        "line_items": items,
+                        "total_amount_cents": sum(items.values()),
+                        "purpose": "REFERENCE",
+                    }
+            return None
+
+    @staticmethod
+    def reviewed_estimate(conn, ticket_id):
+        quote = billing.latest(conn, ticket_id, "ESTIMATED")
+        if (
+            quote
+            and quote["purpose"] == "REPAIR"
+            and quote["status"] not in {"SUPERSEDED", "DISPUTED"}
+            and "MANUAL_REVIEW" in json.loads(quote["price_rule_ids"])
+        ):
+            return quote
+        return None
 
     def estimate_and_route(
         self,
@@ -199,6 +250,7 @@ class TicketIntake:
         override=None,
         route=True,
         reassessed=False,
+        reviewed_prices=None,
     ):
         payer = ticket["responsibility"]
         if not reassessed:
@@ -234,9 +286,13 @@ class TicketIntake:
             )
             return []
         previous = billing.latest(conn, ticket["id"], "ESTIMATED")
-        estimate = billing.quote(
-            conn, ticket, "ESTIMATED", {k: price[k] for k in billing.CHARGES}, [price["price_id"]], now, actor
-        )
+        estimate = self.reviewed_estimate(conn, ticket["id"]) if reviewed_prices is None else None
+        if not estimate:
+            items = reviewed_prices if reviewed_prices is not None else {k: price[k] for k in billing.CHARGES}
+            rules = [price["price_id"]]
+            if reviewed_prices is not None:
+                rules.append("MANUAL_REVIEW")
+            estimate = billing.quote(conn, ticket, "ESTIMATED", items, rules, now, actor)
         if not previous or estimate["quote_id"] != previous["quote_id"]:
             self.record_event(
                 conn,

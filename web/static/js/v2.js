@@ -6,7 +6,7 @@ const labels = {visit_fee_cents:"上门费",labor_fee_cents:"人工费",parts_fe
 const jobs = {DIAGNOSIS:"现场诊断",REPAIR:"正式维修"};
 const jobStates = {QUEUED:"排队中",RUNNING:"执行中",WAITING_CONFIRMATION:"待费用确认",SUSPENDED:"已挂起"};
 const incidentLabels = {ALERT:"待核实",CONFIRMED:"已确认",IN_PROGRESS:"统一检修中",DISMISSED:"已排除",RESOLVED:"服务已恢复"};
-const portal = () => state.role === "resident" ? "/resident" : "/staff";
+const portal = () => `/${state.user.portal}`;
 const yuan = cents => "¥" + (cents / 100).toFixed(2);
 const photoURL = (id,aid) => `${portal()}/api/evidence/${encodeURIComponent(id)}/${encodeURIComponent(aid)}`;
 
@@ -21,7 +21,7 @@ function ticketEvidence(ticket) {
   const evidence = ticket.evidence || [];
   return evidence.length ? `<details class="v2-section"><summary>故障图片与观察（${evidence.length}）</summary><div class="photo-grid">${evidence.map(e => `
     <figure><a href="${photoURL(ticket.id,e.attachment_id)}" target="_blank" rel="noopener"><img src="${photoURL(ticket.id,e.attachment_id)}" alt="工单故障证据" loading="lazy"></a>
-    <figcaption>${esc(e.analysis.observations?.join("；") || ({FAILED:"视觉识别失败",NOT_CONFIGURED:"未配置视觉模型",NO_CONSENT:"仅本地留存"})[e.analysis.status] || "图片已留存")}
+    <figcaption>${esc(e.analysis.description || e.analysis.observations?.join("；") || ({FAILED:"视觉识别失败",NOT_CONFIGURED:"未配置视觉模型",NO_CONSENT:"仅本地留存"})[e.analysis.status] || "图片已留存")}
     ${e.analysis.limitations ? `<small>${esc(e.analysis.limitations)}</small>` : ""}</figcaption></figure>`).join("")}</div></details>` : "";
 }
 
@@ -52,14 +52,14 @@ function ticketFacts(ticket) {
     <button class="text-button" data-audit="${esc(ticket.id)}">查看工单记录</button></div>${quoteCards(ticket)}${ticketEvidence(ticket)}`;
 }
 
-function queuePanel(person,admin=false) {
+function queuePanel(person) {
   if (!person) return "";
   const pending = person.queue.filter(j => j.status==="QUEUED");
-  return `<section class="panel v2-section queue-panel"><div class="panel-header"><h2>${admin?esc(person.name):"我的任务队列"}</h2>
+  return `<section class="panel v2-section queue-panel"><div class="panel-header"><h2>${esc(person.name)}</h2>
     <span class="subtle">模拟估算</span></div><div class="review-item"><p>技能 ${Object.keys(person.skills).map(k => esc(state.data.devices[k])).join("、")} · 待处理 ${person.pending_count} 单</p>
     <p>剩余工作量 ${person.remaining_work_minutes} 分钟 · 预计可用 ${time(person.estimated_available_at)}</p>
     ${person.queue.length ? `<div class="table-scroll"><table><thead><tr><th>任务</th><th>状态 / 顺序</th><th>预计开始</th><th>预计完成</th><th>剩余</th></tr></thead>
-    <tbody>${person.queue.map(j => `<tr><td><button class="text-button" ${admin?"data-detail":"data-work-ticket"}="${esc(j.ticket_id)}">${esc(j.ticket_id)}</button><small>${jobs[j.task_type]} · ${j.priority?"紧急":"普通"}</small></td>
+    <tbody>${person.queue.map(j => `<tr><td><button class="text-button" data-detail="${esc(j.ticket_id)}">${esc(j.ticket_id)}</button><small>${jobs[j.task_type]} · ${j.priority?"紧急":"普通"}</small></td>
     <td>${jobStates[j.status]}${j.status==="QUEUED" ? ` · 第 ${pending.indexOf(j)+1} 位` : ""}${j.overdue?" · 已超时":""}</td><td>${time(j.estimated_start_at)}</td><td>${time(j.estimated_finish_at)}</td><td>${j.remaining_minutes} 分钟</td></tr>`).join("")}</tbody></table></div>` : "<p>暂无任务</p>"}</div></section>`;
 }
 
@@ -74,7 +74,12 @@ function incidentsPanel() {
 
 function uploadControls(ticketId) {
   return `<div class="v2-upload"><label>故障图片 <input type="file" accept="image/png,image/jpeg" data-image-upload="${esc(ticketId || "")}"></label>
-    <label><input type="checkbox" data-vision-consent> 同意将本张图片发给已配置的外部视觉模型。请避开无关个人信息。</label><small>PNG 或 JPEG，最大 3 MiB</small></div>`;
+    ${state.data.vision_available
+      ? '<label><input type="checkbox" data-vision-consent> 同意把本张图片发给 OpenAI 生成描述。请避开无关个人信息。</label>'
+      : '<small>当前服务未配置视觉识别，照片会保存在本机。</small>'}
+    <div class="v2-actions"><button type="button" class="button secondary compact" data-send-photo disabled>发送图片</button>
+      <small>PNG 或 JPEG，最大 3 MiB</small></div>
+    <p class="subtle" data-photo-status aria-live="polite"></p></div>`;
 }
 
 async function uploadPhoto(file, options) {
@@ -127,20 +132,42 @@ function bindV2(openDialog,perform,refresh,render) {
     form(esc(b.textContent.trim()),fields,(values,button) => perform({...payload,...Object.fromEntries(values),
       ...(values.has("minutes") ? {minutes:Number(values.get("minutes"))} : {})},button));
   });
-  document.querySelectorAll("[data-image-upload]").forEach(input => input.onchange = async () => {
-    const file = input.files[0];
-    if (!file) return;
-    const consent = input.closest(".v2-upload").querySelector("[data-vision-consent]").checked;
-    try {
-      const result = await uploadPhoto(file,{consent,ticket_id:input.dataset.imageUpload||undefined,
-        conversation_id:state.role==="resident"?state.conversation?.conversation_id:undefined});
-      if (state.role==="resident") {
-        state.conversation=result;
-        localStorage.setItem(`slai-chat-${state.user.id}`,result.conversation_id);
+  document.querySelectorAll("[data-image-upload]").forEach(input => {
+    const controls = input.closest(".v2-upload");
+    const consent = controls.querySelector("[data-vision-consent]");
+    const button = controls.querySelector("[data-send-photo]");
+    const status = controls.querySelector("[data-photo-status]");
+    input.onchange = () => {button.disabled = !input.files.length; status.textContent = "";};
+    button.onclick = async () => {
+      const file = input.files[0];
+      if (!file || state.sending) return;
+      const resident = state.role === "resident";
+      const analyze = consent?.checked === true;
+      state.sending = true;
+      button.disabled = input.disabled = true;
+      if (consent) consent.disabled = true;
+      status.textContent = analyze ? "正在生成图片描述…" : "正在保存图片…";
+      try {
+        const result = await uploadPhoto(file,{consent:analyze,ticket_id:input.dataset.imageUpload||undefined,
+          conversation_id:resident?state.conversation?.conversation_id:undefined});
+        if (resident) {
+          state.conversation = result;
+          state.selectedTicket = result.session.ticket_id || state.selectedTicket;
+          localStorage.setItem(`slai-chat-${state.user.id}`,result.conversation_id);
+        }
+        await refresh(false);
+        state.sending = false;
+        render();
+        toast("图片已保存");
+      } catch (e) {
+        status.textContent = "";
+        toast(e.message||"图片读取失败");
+      } finally {
+        state.sending = false;
+        button.disabled = input.disabled = false;
+        if (consent) consent.disabled = false;
       }
-      await refresh(false); render(); toast("图片已保存");
-    } catch (e) {toast(e.message||"图片读取失败");}
-    finally {input.value="";}
+    };
   });
   document.querySelectorAll("[data-audit]").forEach(b => b.onclick = async () => {
     try {

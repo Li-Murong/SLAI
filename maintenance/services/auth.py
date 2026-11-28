@@ -44,8 +44,12 @@ class AuthService:
                                    "role": role, "unit_id": unit_id, "technician_id": technician_id,
                                    "password_hash": self.passwords.hash(password)})
 
+    @staticmethod
+    def matches_portal(role, portal):
+        return role == portal or portal == "staff" and role in {"admin", "technician"}
+
     def login(self, portal, username, password, source="local", previous_token=None):
-        if portal not in {"staff", "resident"}:
+        if portal not in {"staff", "resident", "technician", "admin"}:
             raise InvalidCredentials("账号或密码错误，或账号不属于此入口")
         if not isinstance(username, str) or not isinstance(password, str) or len(username) > 64 or len(password) > 256:
             raise InvalidCredentials("账号或密码错误，或账号不属于此入口")
@@ -61,7 +65,7 @@ class AuthService:
             self.failures[source] = (count + 1, since)
         account = self.accounts.find_account(username)
         verified = self.passwords.verify(password, account["password_hash"] if account else self.dummy_hash)
-        if not account or not verified or not account["enabled"] or (account["role"] == "resident") != (portal == "resident"):
+        if not account or not verified or not account["enabled"] or not self.matches_portal(account["role"], portal):
             raise InvalidCredentials("账号或密码错误，或账号不属于此入口")
         with self.lock:
             self.failures.pop(source, None)
@@ -69,7 +73,12 @@ class AuthService:
         expires_at = int(now) + self.session_seconds
         self.accounts.save_session(self.token_hash(token), account["id"], portal, csrf, expires_at)
         if previous_token:
-            self.logout(previous_token)
+            try:
+                self.authenticate(previous_token, portal)
+            except AuthenticationRequired:
+                pass
+            else:
+                self.logout(previous_token)
         return token, LoginSession(self.principal(account), csrf, expires_at)
 
     @staticmethod
@@ -84,7 +93,7 @@ class AuthService:
         if not saved or saved["portal"] != portal or not saved["enabled"] or saved["expires_at"] <= time.time():
             raise AuthenticationRequired("登录已失效，请重新登录")
         user = self.principal(saved)
-        if user.portal != portal:
+        if not self.matches_portal(user.role, portal):
             raise AuthenticationRequired("账号入口已变更，请重新登录")
         return LoginSession(user, saved["csrf"], saved["expires_at"])
 

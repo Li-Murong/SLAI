@@ -103,6 +103,13 @@ class WebFlowTests(unittest.TestCase):
         cancelled = self.app.action({"ticket_id": ticket["id"], "action": "cancel", "unit_id": "302", "note": "自行解决"}, self.resident)
         self.assertEqual(cancelled["status"], "CANCELLED")
         self.assertIsNotNone(cancelled["closed_at"])
+        labels = self.app.snapshot(self.resident)["statuses"]
+        self.assertEqual(labels["CANCELLED"], labels["RESOLVED"])
+        conversation = self.app.conversation(None, self.resident)
+        progress = self.app.chat(
+            {"message": "查进度", "conversation_id": conversation["conversation_id"]}, self.resident
+        )
+        self.assertEqual(progress["messages"][-1]["content"], f"工单 {ticket['id']} · 已完成。")
         with self.assertRaises(ValueError):
             self.act(ticket, "accept")
         next_ticket = self.create_ticket()
@@ -118,6 +125,40 @@ class WebFlowTests(unittest.TestCase):
         self.assertEqual(ticket["status"], "AWAITING_REVIEW")
         result = self.app.action({"ticket_id": ticket["id"], "action": "cancel", "unit_id": "401"}, self.other)
         self.assertEqual(result["status"], "CANCELLED")
+
+    def test_quick_report_shows_estimate_and_followup_uses_previous_reply(self):
+        first = self.app.chat({"message": "空调不制冷，没有异响和焦味"}, self.resident)
+        self.assertIn("预估总价 ¥110.00", first["messages"][-1]["content"])
+        self.assertIn("制冷模式", first["messages"][-1]["content"])
+        ticket_id = first["session"]["ticket_id"]
+        follow_up = "我已经确认是制冷模式，开了二十分钟还是不凉"
+        original_extract = self.app.agent.extract
+        with patch.object(self.app.agent, "extract", wraps=original_extract) as model:
+            second = self.app.chat({"message": follow_up, "conversation_id": first["conversation_id"]}, self.resident)
+        self.assertIn(first["messages"][-1], model.call_args.args[0])
+        reply = second["messages"][-1]["content"]
+        self.assertIn("开了二十分钟", reply)
+        self.assertIn("自查后仍有故障", reply)
+        self.assertLess(reply.index("预估总价"), reply.index("确认派单"))
+        self.assertIn("住户预估应付 ¥0.00", reply)
+        self.assertIsNone(self.db.get_ticket(ticket_id)["assignee"])
+        self.app.chat({"message": "确认派单", "conversation_id": first["conversation_id"]}, self.resident)
+        self.assertEqual(self.db.get_ticket(ticket_id)["status"], "PENDING_ACCEPTANCE")
+
+    def test_viewing_an_estimate_does_not_dispatch_and_correction_requotes(self):
+        first = self.app.chat({"message": "空调不制冷"}, self.resident)
+        cid = first["conversation_id"]
+        tid = first["session"]["ticket_id"]
+        estimate = self.app.chat({"message": "查看预估报价", "conversation_id": cid,
+                                  "device_id": "EQ-001"}, self.resident)
+        self.assertIn("预估总价 ¥110.00", estimate["messages"][-1]["content"])
+        previous_quote = self.db.get_estimate(tid)
+        self.assertIsNone(self.db.get_ticket(tid)["assignee"])
+        changed = self.app.chat({"message": "更正：其实是水龙头漏水", "conversation_id": cid}, self.resident)
+        self.assertIn("给排水", changed["messages"][-1]["content"])
+        self.assertNotEqual(self.db.get_estimate(tid)["quote_id"], previous_quote["quote_id"])
+        self.assertEqual(self.db.get_ticket(tid)["device_id"], "EQ-004")
+        self.assertIsNone(self.db.get_ticket(tid)["assignee"])
 
     def test_completion_time_and_note_validation_are_atomic(self):
         ticket = self.create_ticket()

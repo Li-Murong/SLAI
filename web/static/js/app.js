@@ -58,9 +58,12 @@ async function loadConversation() {
 async function sendMessage(text) {
   if (state.sending || !text.trim()) return;
   const devicePicker = $("#report-device");
-  const deviceId = devicePicker?.selectedOptions[0]?.hasAttribute("data-unlisted") ? "" : devicePicker?.value || undefined;
-  if (devicePicker && ["确认派单", "帮我安排维修", "帮我派单", "/dispatch", "已恢复", "确认已恢复", "/resolved"].includes(text.trim())) {
-    if (!devicePicker.value && devicePicker.options.length>3) { toast("请选择报修设备，或选择设备未在清单中"); devicePicker.focus(); return; }
+  const needsAsset = devicePicker && ["查看预估报价", "看预估报价", "确认派单", "帮我安排维修",
+    "帮我派单", "/dispatch", "已恢复", "确认已恢复", "/resolved"].includes(text.trim());
+  let deviceId;
+  if (needsAsset) {
+    if (!devicePicker.value) { toast("请选择报修设备，或选择设备未在清单中"); devicePicker.focus(); return; }
+    deviceId = devicePicker.selectedOptions[0]?.hasAttribute("data-unlisted") ? "" : devicePicker.value;
   }
   const retrySlot = `slai-retry-${state.user.id}`;
   const fingerprint = JSON.stringify([state.conversation?.conversation_id || null,text,deviceId || null]);
@@ -71,6 +74,7 @@ async function sendMessage(text) {
   try {
     state.conversation = await api("/api/chat", {message: text, message_id:key, device_id: deviceId, unit_id: state.unit, conversation_id: state.conversation?.conversation_id});
     localStorage.setItem(`slai-chat-${state.user.id}`, state.conversation.conversation_id);
+    state.selectedTicket = state.conversation.session.ticket_id || state.selectedTicket;
     sessionStorage.removeItem(retrySlot); state.draft = "";
     await refresh(false);
   } catch (error) { toast(error.message); }
@@ -96,11 +100,54 @@ async function perform(data, button) {
     const result = await api("/api/action", data);
     $("#action-dialog").close();
     if (data.action === "note" || data.action === "resolve") delete state.notes[data.ticket_id];
+    if (state.role === "technician" && state.workFilter !== "all") {
+      const follow = {ON_HOLD: "suspended", RESOLVED: "history", AWAITING_ACTUAL_CONFIRMATION: "waiting"};
+      if (["hold", "resume", "resolve", "diagnose"].includes(data.action)) {
+        state.workFilter = follow[result.status] || "active";
+        state.workTicket = data.ticket_id;
+      }
+    }
     await refresh(false); shell();
     toast(({hold:"已挂起工单", resume:"已恢复处理", review_close:"已关单", review_dispatch:"已派单", accept:"已接单，请及时安排上门", start:"已开始维修", resolve:"维修已完成，记录已保存", return:({AWAITING_REVIEW:"工单已退回，已转交管理员",RETURN_REVIEWING:"工单已退回，正在复判",
       AWAITING_ESTIMATE_CONFIRMATION:"已退回，等待住户确认预估报价",AWAITING_ACTUAL_CONFIRMATION:"已退回，等待住户确认实际报价",
-      PENDING_ACCEPTANCE:"已根据退单反馈重新派单",INCIDENT_PENDING:"已退回，等待群体事件处理"})[result.status] || "退单已记录", cancel:"本次报修已结束", note:"维修记录已保存"})[data.action] || "操作已保存");
+      PENDING_ACCEPTANCE:"已根据退单反馈重新派单",INCIDENT_PENDING:"已退回，等待群体事件处理"})[result.status] || "退单已记录", cancel:"已保存结单记录", note:"维修记录已保存"})[data.action] || "操作已保存");
   } catch (error) { toast(error.message); if (button) button.disabled = false; }
+}
+
+const reviewPriceFields = {visit_fee_cents:"上门费", labor_fee_cents:"人工费", parts_fee_cents:"配件费"};
+const toYuan = cents => (cents / 100).toFixed(2);
+const toCents = value => Math.round(Number(value) * 100);
+
+function renderReviewPriceCatalog(ticket, review) {
+  const device = $("#review-device").value;
+  const catalog = (state.data.repair_price_catalog || []).filter(row => !device || device === "other" || row.catalog_device === device);
+  const faultLabels = new Map(state.data.fault_catalog.map(f => [f.id, f.name]));
+  const focusFault = $("#review-fault").value || `${ticket?.device || review.device}_${ticket?.symptom || review.symptom}`;
+  const rows = [...catalog.filter(row => row.fault_type_id === focusFault),
+    ...catalog.filter(row => row.fault_type_id !== focusFault)];
+  const price = value => value == null ? "待核实" : `¥${toYuan(value)}`;
+  $("#review-price-catalog").innerHTML = rows.length ? `<div class="table-scroll"><table>
+    <thead><tr><th scope="col">设备和故障</th><th scope="col">上门</th><th scope="col">人工</th>
+      <th scope="col">配件</th><th scope="col">合计</th><th scope="col">操作</th></tr></thead>
+    <tbody>${rows.map(row => {
+      const fees = Object.keys(reviewPriceFields).map(key => row[key]);
+      const complete = fees.every(Number.isInteger);
+      return `<tr${row.fault_type_id === focusFault ? ' class="review-price-match"' : ""}>
+        <th scope="row">${esc(faultLabels.get(row.fault_type_id) || row.fault_type_id)}
+          ${row.model_name ? `<small>${esc(row.model_name)}</small>` : ""}</th>
+        ${fees.map(value => `<td>${price(value)}</td>`).join("")}
+        <td>${price(complete ? fees.reduce((a,b) => a+b,0) : null)}</td>
+        <td>${complete ? `<button type="button" class="text-button" data-fill-price="${esc(row.price_id)}">填入费用</button>` : ""}</td></tr>`;
+    }).join("")}</tbody></table></div>` : "<p>当前专业没有有效参考价格。</p>";
+  $("#review-price-catalog").onclick = event => {
+    const button = event.target.closest("[data-fill-price]");
+    if (!button) return;
+    const selected = rows.find(row => row.price_id === button.dataset.fillPrice);
+    if (selected) {
+      for (const key of Object.keys(reviewPriceFields)) $("#review-" + key).value = toYuan(selected[key]);
+      $("#review-price-source").textContent = `已填入 ${faultLabels.get(selected.fault_type_id)} 的模拟参考价，可调整。`;
+    }
+  };
 }
 
 function reviewDialog(id) {
@@ -120,10 +167,21 @@ function reviewDialog(id) {
     <button class="text-button" data-audit="${esc(review.ticket_id)}">查看工单证据与版本</button></div>` : ""}${history ? `<h3>维修工退回记录</h3><ol>${history}</ol>` : ""}<form id="review-form">
     <label for="review-unit">房间</label><select id="review-unit" ${review.unit_id ? "disabled" : ""}><option value="">请选择</option>${state.data.units.map(u => `<option value="${esc(u.id)}" ${u.id === review.unit_id ? "selected" : ""}>${esc(u.id)}</option>`).join("")}</select>
     <label for="review-device">派单专业</label><select id="review-device"><option value="">请选择</option>${Object.entries(state.data.devices).map(([id,name]) => `<option value="${esc(id)}" ${id === review.device ? "selected" : ""}>${esc(name)}</option>`).join("")}</select>
-    <label>模拟上门诊断费（整数分，默认免费）<input type="number" id="diagnosis-fee" min="0" max="10000000" value="${diagnosisFee}"></label>
+    <label>模拟上门诊断费（元，默认免费）<input type="number" id="diagnosis-fee" min="0" max="100000" step="0.01" value="${toYuan(diagnosisFee)}"></label>
     <label for="review-assignee">维修工</label><select id="review-assignee"></select>
     <label><input id="review-urgent" type="checkbox" ${review.urgent ? "checked disabled" : ""}> 紧急优先入队</label>
     <label>更正故障<select id="review-fault"><option value="">请选择</option>${state.data.fault_catalog.map(f => `<option value="${esc(f.id)}">${esc(f.name)}</option>`).join("")}</select></label>
+    <details class="v2-section review-price-reference" open>
+      <summary>维修费用参考表（元）</summary>
+      <p class="subtle">模拟目录价，可按上方维修专业筛选。独立上门诊断费请在上方填写。</p>
+      <div id="review-price-catalog"></div>
+      <p class="subtle" id="review-price-source" role="status"></p>
+    </details>
+    <fieldset class="review-price-inputs"><legend>维修费用（元，可选）</legend>
+      <div>${Object.entries(reviewPriceFields).map(([key,label]) => `<label for="review-${key}">${label}
+        <input id="review-${key}" type="number" min="0" max="100000" step="0.01"></label>`).join("")}</div>
+      <p class="subtle">填好三项后选择「处理责任与报价」。三项留空时沿用当前报价流程。</p>
+    </fieldset>
     <label>核实责任<select id="review-payer"><option value="">请选择</option><option value="PROPERTY">物业承担</option><option value="RESIDENT">住户承担</option><option value="WARRANTY">保修免费</option></select></label>
     ${review.urgent ? '<label><input type="checkbox" id="safety-cleared"> 已核实现场安全，可交回自动流程</label>' : ""}
     <label for="review-note">处理说明</label><textarea id="review-note" required maxlength="2000"></textarea>
@@ -137,16 +195,30 @@ function reviewDialog(id) {
     $("#review-assignee").innerHTML = `<option value="">按专业匹配</option>${people.map(t => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}`;
   }
   $("#review-unit").onchange = listWorkers;
-  $("#review-device").onchange = listWorkers;
+  $("#review-device").onchange = () => { listWorkers(); renderReviewPriceCatalog(ticket,review); };
+  $("#review-fault").onchange = () => renderReviewPriceCatalog(ticket,review);
   listWorkers();
+  renderReviewPriceCatalog(ticket,review);
   bindV2(openDialog,perform,refresh,shell);
   $("#review-form").onsubmit = event => {
     event.preventDefault();
     const action = event.submitter?.value;
     if (!action) return;
     const continueRepair = action === "review_continue_repair";
-    perform({action:continueRepair?"review_dispatch":action, continue_repair:continueRepair, review_id:id, device:$("#review-device").value, unit_id:$("#review-unit").value,
-             assignee:$("#review-assignee").value, diagnosis_fee_cents:continueRepair?0:Number($("#diagnosis-fee").value || 0), fault_type:$("#review-fault").value, responsibility:$("#review-payer").value, safety_confirmed:$("#safety-cleared")?.checked??false, urgent:$("#review-urgent").checked, note:$("#review-note").value}, event.submitter);
+    const values = Object.keys(reviewPriceFields).map(key => [key, $("#review-" + key).value]);
+    let repairLineItems;
+    if (action === "review_responsibility" && values.some(([, value]) => value !== "")) {
+      if (values.some(([, value]) => value === "")) { toast("请填齐上门费、人工费和配件费"); return; }
+      repairLineItems = Object.fromEntries(values.map(([key,value]) => [key,toCents(value)]));
+    }
+    perform({
+      action:continueRepair?"review_dispatch":action, continue_repair:continueRepair, review_id:id,
+      device:$("#review-device").value, unit_id:$("#review-unit").value, assignee:$("#review-assignee").value,
+      diagnosis_fee_cents:continueRepair?0:toCents($("#diagnosis-fee").value),
+      fault_type:$("#review-fault").value, responsibility:$("#review-payer").value,
+      repair_line_items:repairLineItems, safety_confirmed:$("#safety-cleared")?.checked??false,
+      urgent:$("#review-urgent").checked, note:$("#review-note").value
+    }, event.submitter);
   };
 }
 
@@ -243,7 +315,11 @@ function bind() {
   $("#chat-form")?.addEventListener("submit", event => {event.preventDefault(); sendMessage(state.draft);});
   document.querySelectorAll("[data-message]").forEach(button => button.onclick = () => sendMessage(button.dataset.message));
   document.querySelectorAll("[data-work-filter]").forEach(button => button.onclick = () => {state.workFilter = button.dataset.workFilter; shell();});
-  document.querySelectorAll("[data-work-ticket]").forEach(button => button.onclick = () => {state.workTicket = button.dataset.workTicket; if (button.closest(".queue-panel")) state.workFilter="all"; shell();});
+  document.querySelectorAll("[data-work-ticket]").forEach(button => button.onclick = () => {
+    state.workTicket = button.dataset.workTicket;
+    shell();
+    if (matchMedia("(max-width: 760px)").matches) $("#work-detail")?.scrollIntoView({block: "start"});
+  });
   $("#repair-note")?.addEventListener("input", event => state.notes[event.target.dataset.ticket] = event.target.value);
   document.querySelectorAll("[data-review]").forEach(button => button.onclick = () => reviewDialog(button.dataset.review));
   document.querySelectorAll("[data-action]").forEach(button => button.onclick = () => {
@@ -281,5 +357,8 @@ function bindDetails() {
     if (state.role === "resident") await loadConversation();
     shell();
   } catch { $("#reconnect")?.addEventListener("click", () => location.reload()); return; }
-  setInterval(() => {if (!state.sending && !document.hidden) refresh().catch(() => {});}, 10000);
+  setInterval(() => {
+    const pendingPhoto = [...document.querySelectorAll("[data-image-upload]")].some(input => input.files.length);
+    if (!state.sending && !document.hidden && !pendingPhoto) refresh().catch(() => {});
+  }, 10000);
 })();

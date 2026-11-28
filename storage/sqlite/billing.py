@@ -49,6 +49,29 @@ def price_for(conn, ticket, today):
     return dict(row) if row else None
 
 
+def active_price_catalog(conn, today):
+    rows = conn.execute(
+        """SELECT p.*, m.model_name, COALESCE(p.device_type_id, m.device_type_id) AS catalog_device
+           FROM repair_prices p LEFT JOIN device_models m USING(model_id)
+           WHERE p.effective_from<=? AND (p.effective_to IS NULL OR p.effective_to>=?)
+           ORDER BY catalog_device,p.fault_type_id,p.model_id,p.effective_from DESC,p.price_id""",
+        (today, today),
+    )
+    current = {}
+    for row in rows:
+        key = (row["fault_type_id"], row["model_id"], row["catalog_device"])
+        current.setdefault(key, dict(row))
+    return list(current.values())
+
+
+def valid_line_items(items):
+    return (
+        isinstance(items, dict)
+        and set(items) == set(CHARGES)
+        and all(type(value) is int and 0 <= value <= 10_000_000 for value in items.values())
+    )
+
+
 def resident_evidence(conn, ticket):
     messages = conn.execute(
         "SELECT message_id,content FROM ticket_messages WHERE ticket_id=? AND role='resident' ORDER BY sequence_number",

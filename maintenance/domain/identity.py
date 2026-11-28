@@ -12,11 +12,11 @@ class Principal:
 
     @property
     def portal(self):
-        return "resident" if self.role == "resident" else "staff"
+        return self.role
 
     @property
     def home(self):
-        return "/resident/app" if self.role == "resident" else f"/staff/{self.role}"
+        return f"/{self.portal}/app"
 
     def public(self):
         return {**asdict(self), "portal": self.portal, "home": self.home}

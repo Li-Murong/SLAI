@@ -6,6 +6,7 @@ from uuid import uuid4
 from maintenance.domain.constants import RETURN_REASONS, STATUSES
 from maintenance.domain.models import DEVICES, FAULT_TYPES, SYMPTOMS, Report, Session
 from maintenance.domain.identity import Principal
+from maintenance.domain.photo_evidence import photo_description
 from maintenance.domain.errors import AccessDenied, ModelError
 from maintenance.domain.rules import detect_hazard
 from maintenance.services.evidence import decode_image
@@ -69,6 +70,7 @@ class MaintenanceService:
             "room_devices": room_devices,
             "user": user.public(),
             "provider": self.provider,
+            "vision_available": self.vision is not None,
             "fault_catalog": [
                 {
                     "id": key,
@@ -131,6 +133,7 @@ class MaintenanceService:
                 if (
                     not mid
                     and not attachment
+                    and not session.last_question
                     and messages
                     and messages[-2].get("content") == text
                     and messages[-2].get("device_id") == data.get("device_id")
@@ -159,6 +162,7 @@ class MaintenanceService:
                 actor=user.id,
                 conversation_id=cid,
                 evidence=evidence,
+                current_photo=image if attachment else None,
             )
             if attachment and attachment[2].get("potential_hazards"):
                 reply = workflow._escalate("图片显示疑似安全风险", "SAFETY", urgent=True)
@@ -170,16 +174,18 @@ class MaintenanceService:
                     message_id=f"{user.id}:{mid}" if mid and not attachment else None,
                     auditable=not attachment,
                 )
-            if attachment and attachment[2]["status"] != "ANALYZED":
-                reply = (
-                    "图片已保存，"
-                    + (
-                        "视觉识别失败。"
-                        if attachment[2]["status"] == "FAILED"
-                        else "本次未进行外部视觉识别。"
-                    )
-                    + reply
-                )
+            if attachment:
+                analysis = attachment[2]
+                description = photo_description(analysis)
+                if description:
+                    reply = f"图片描述：{description}\n\n{reply}"
+                else:
+                    status = {
+                        "FAILED": "图片已保存，识别暂未成功。",
+                        "NO_CONSENT": "图片已保存在本机。勾选视觉识别授权后重新发送，即可分析图片。",
+                        "NOT_CONFIGURED": "图片已保存在本机，当前服务未配置视觉识别。",
+                    }[analysis["status"]]
+                    reply = f"{status}\n\n{reply}"
             session = workflow.session
             current = self.db.get_ticket(session.ticket_id) if session.ticket_id else None
             if current:
@@ -265,7 +271,11 @@ class MaintenanceService:
                     category="SAFETY",
                     ticket_id=tid,
                 )
-            elif analysis.get("visible_damage") and not ticket["human_control"] and data.get("purpose") != "return":
+            elif (
+                analysis.get("visible_damage")
+                and not ticket["human_control"]
+                and data.get("purpose") != "return"
+            ):
                 self.db.reassess_open_ticket(
                     tid, ticket["original_text"] or "", self.db.audit(tid, user)["evidence"], Report()
                 )
@@ -362,8 +372,15 @@ class MaintenanceService:
                 raise AccessDenied("仅可操作分配给本人的工单，工单可能已改派")
             if action == "return":
                 return return_ticket(
-                    self.db, self.agent, ticket, user.technician_id, user.id, data.get("return_reason"), note,
-                    attachments=data.get("attachment_ids", []), scope_changed=data.get("scope_changed", False),
+                    self.db,
+                    self.agent,
+                    ticket,
+                    user.technician_id,
+                    user.id,
+                    data.get("return_reason"),
+                    note,
+                    attachments=data.get("attachment_ids", []),
+                    scope_changed=data.get("scope_changed", False),
                     queue_item_id=data.get("queue_item_id"),
                 )
             if ticket["assignee"] != user.technician_id:

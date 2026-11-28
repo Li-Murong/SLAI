@@ -6,6 +6,7 @@ from maintenance.domain.constants import RETURN_REASONS
 from maintenance.domain.errors import ModelError
 from maintenance.domain.models import FAULT_TYPES
 from maintenance.domain.rules import detect_hazard
+from maintenance.domain.photo_evidence import photo_context
 from maintenance_agent.prompts import RETURN_CONTEXT
 
 
@@ -57,7 +58,9 @@ def return_ticket(
         "room": ticket["unit_id"],
         "previous_fault": [ticket["device"], ticket["symptom"]],
         "assets_and_warranties": context["assets"],
-        "photo_observations": record["evidence"],
+        "photo_observations": [
+            observation for photo in record["evidence"] if (observation := photo_context(photo))
+        ],
         "responsibility_history": record["assessments"],
         "onsite_plan": json.loads(ticket["diagnosis_json"] or "null"),
         "resident_dialogue": [

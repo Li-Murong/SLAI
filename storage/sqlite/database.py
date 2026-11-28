@@ -411,6 +411,11 @@ class Database(TicketIntake, TicketOperations, TicketReturns, Reviews):
                 "events": events,
                 "units": units,
                 "incidents": incidents,
+                **(
+                    {"repair_price_catalog": billing.active_price_catalog(conn, billing.business_date(now))}
+                    if not where
+                    else {}
+                ),
             }
 
     def reassess_open_ticket(self, ticket_id, words, evidence, report):

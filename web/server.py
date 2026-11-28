@@ -11,7 +11,7 @@ from threading import Event, Thread
 from maintenance.services.auth import AuthService
 from maintenance.services.maintenance import MaintenanceService
 from maintenance.config import DEFAULT_DB
-from maintenance_agent.config import PROVIDERS, load_provider
+from maintenance_agent.config import DEFAULT_TEXT_PROVIDER, PROVIDERS, load_provider
 from maintenance.domain.errors import AccessDenied, AuthenticationRequired, InvalidCredentials, LoginThrottled, StorageError
 from storage.sqlite.accounts import SQLiteAccounts
 from storage.bootstrap import initialize_demo_accounts
@@ -23,7 +23,8 @@ from maintenance_agent.providers.model import Agent
 from maintenance_agent.providers.vision import Vision
 
 STATIC = Path(__file__).with_name("static")
-PORTALS = {"resident", "staff"}
+APP_PORTALS = {"resident", "technician", "admin"}
+PORTALS = APP_PORTALS | {"staff"}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -91,6 +92,11 @@ class Handler(BaseHTTPRequestHandler):
             portal = parts[0]
             if portal not in PORTALS:
                 return self.respond(404, {"error": "页面不存在"})
+            if portal == "staff":
+                if parts in (["staff"], ["staff", "login"]):
+                    return self.redirect("/")
+                if parts in (["staff", "admin"], ["staff", "technician"]):
+                    return self.redirect(f"/{parts[1]}/app")
             if parts == [portal]:
                 return self.redirect(f"/{portal}/login")
             if parts == [portal, "login"]:
@@ -98,7 +104,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.redirect(self.session(portal).user.home)
                 except AuthenticationRequired:
                     return self.respond(200, (STATIC / "login.html").read_bytes(), "text/html; charset=utf-8")
-            is_page = url.path in {"/resident/app", "/staff/admin", "/staff/technician"}
+            is_page = portal in APP_PORTALS and parts == [portal, "app"]
             try:
                 session = self.session(portal)
             except AuthenticationRequired:
@@ -182,9 +188,10 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(500, {"error": "数据操作失败，请刷新后重试"})
 
 
-def make_server(db, provider="demo", port=8000, *, secure_cookies=False):
+def make_server(db, provider=DEFAULT_TEXT_PROVIDER, port=8000, *, secure_cookies=False):
     agent = DemoAgent() if provider == "demo" else Agent(load_provider(provider))
-    application = MaintenanceService(db, SQLiteConversations(db), agent, provider, Vision.configured())
+    vision = Vision.configured(allow_shared_key=provider != "demo")
+    application = MaintenanceService(db, SQLiteConversations(db), agent, provider, vision)
     auth = AuthService(SQLiteAccounts(db), PBKDF2Passwords())
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     server.application, server.auth, server.secure_cookies = application, auth, secure_cookies
@@ -192,10 +199,11 @@ def make_server(db, provider="demo", port=8000, *, secure_cookies=False):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="SLAI 住户、员工独立登录工作台")
+    parser = argparse.ArgumentParser(description="SLAI 住户、维修工、管理员独立登录工作台")
     parser.add_argument("--db", type=Path, default=DEFAULT_DB)
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--provider", choices=["demo", *PROVIDERS], default="demo")
+    parser.add_argument("--provider", choices=["demo", *PROVIDERS], default=DEFAULT_TEXT_PROVIDER,
+                        help="文字模型，默认 deepseek")
     parser.add_argument("--init-demo-accounts", action="store_true", help="创建缺失的演示账号，并将随机密码写入数据库旁的私有文件")
     parser.add_argument("--secure-cookies", action="store_true", help="仅在 HTTPS 环境发送会话 Cookie")
     args = parser.parse_args()
@@ -208,7 +216,12 @@ def main():
     except (ValueError, OSError, sqlite3.Error, StorageError) as exc:
         parser.exit(1, f"启动失败：{exc}\n")
     base = f"http://127.0.0.1:{server.server_port}"
-    print(f"住户登录：{base}/resident/login\n员工登录：{base}/staff/login", flush=True)
+    text_provider = server.application.agent
+    text_model = "离线 Demo" if args.provider == "demo" else f"{text_provider.provider.name} / {text_provider.provider.model}"
+    vision = server.application.vision
+    vision_model = f"OpenAI / {vision.model}" if vision else "未配置"
+    print(f"文字模型：{text_model}\n图片识别：{vision_model}", flush=True)
+    print(f"住户登录：{base}/resident/login\n维修工登录：{base}/technician/login\n管理员登录：{base}/admin/login", flush=True)
     stopped = Event()
 
     def maintenance():

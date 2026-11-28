@@ -30,7 +30,7 @@ const state = {
   conversation: null, sending: false, refreshing: false, offline: false,
 };
 let toastTimer;
-const portal = location.pathname.startsWith("/staff/") ? "staff" : "resident";
+const portal = location.pathname.split("/")[1];
 const loginURL = `/${portal}/login`;
 
 function toast(message) {
@@ -53,7 +53,12 @@ function time(value, compact = false) {
   return date && !Number.isNaN(+date) ? date.toLocaleString("zh-CN", {timeZone:"Asia/Shanghai",month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", ...(compact ? {} : {year: "numeric"})}) : "—";
 }
 
-function badge(status) { return `<span class="badge ${esc(status.toLowerCase())}"><i></i>${esc(state.data.statuses[status] || status)}</span>`; }
+function displayStatus(status) { return status === "CANCELLED" ? "RESOLVED" : status; }
+
+function badge(status) {
+  const display = displayStatus(status);
+  return `<span class="badge ${esc(display.toLowerCase())}"><i></i>${esc(state.data.statuses[display] || display)}</span>`;
+}
 
 function fault(ticket) { return `${state.data.devices[ticket.device] || ticket.device} · ${state.data.symptoms[ticket.symptom] || ticket.symptom}`; }
 
@@ -91,4 +96,4 @@ function pageHeading(eyebrow, title, description, controls = "") {
   return `<div class="page-heading"><div><div class="eyebrow"><span></span>${eyebrow}</div><h1>${title}</h1><p>${description}</p></div><div class="heading-controls">${controls}</div></div>`;
 }
 
-export { originalReport, $, icon, esc, activeStates, roles, state, portal, loginURL, toast, api, dateValue, time, badge, fault, empty, ticketsForUnit, getSelected, eventLabel, timeline, pageHeading };
+export { originalReport, $, icon, esc, activeStates, roles, state, portal, loginURL, toast, api, dateValue, time, displayStatus, badge, fault, empty, ticketsForUnit, getSelected, eventLabel, timeline, pageHeading };

@@ -11,6 +11,14 @@ DEFAULT_CHECK = troubleshooting["default"]
 SAFE_CHECKS = {FAULT_TYPES[row["fault_type_id"]]: (row["rule_id"], row["instruction"])
                for row in troubleshooting["checks"]}
 
+DEVICE_PATTERNS = {
+    "water_heater": "热水器",
+    "air_conditioner": "空调",
+    "plumbing": "水管|水龙头|下水|马桶|排水|洗手池|停水|没水",
+    "electrical": "电灯|灯具|灯不亮|停电|插座|跳闸|电气|漏电",
+    "lock": "门锁|门打不开",
+}
+
 
 def detect_hazard(text: str, report: Report | None = None) -> str | None:
     for signal, (code, pattern) in HAZARD_RULES.items():

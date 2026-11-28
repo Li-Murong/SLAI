@@ -35,7 +35,7 @@ class AuthTests(unittest.TestCase):
 
     def test_login_uses_stored_role_and_correct_portal(self):
         for portal, username, home in (("resident", "resident302", "/resident/app"),
-                                       ("staff", "admin", "/staff/admin"), ("staff", "techa", "/staff/technician")):
+                                       ("admin", "admin", "/admin/app"), ("technician", "techa", "/technician/app")):
             token, session = self.auth.login(portal, username, self.password)
             self.assertEqual(session.user.home, home)
             self.assertEqual(self.auth.authenticate(token, portal).user.username, username)
